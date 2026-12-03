@@ -20,21 +20,43 @@ src/
     00-Enums.ps1            VCFAPowerState, VCFARequestState, VCFAMachineOperationRoute, VCFAApiException
     01-VCFAConnection.ps1   session + the only HTTP code
     02-VCFAObject.ps1       base class, VCFARequest, VCFAIaasRequest, VCFADeploymentRequest
-    10-VCFAProject.ps1
+    10-VCFAProject.ps1      VCFAProject, VCFAProjectZoneAssignment
     20-VCFADeployment.ps1   VCFADeployment, VCFADeploymentResource, VCFADeploymentAction
+    25-VCFARequestEvent.ps1 VCFARequestEvent, VCFARequestLogEntry, VCFADeploymentUserEvent
     30-VCFAMachine.ps1
-  Functions/Private/      connection registry, error conversion, resolvers, argument completers
-  Functions/Public/<service>/
-  Formats/                table views, keyed by class name
+    31-VCFAMachineParts.ps1 VCFAMachineSnapshot, VCFAMachineDisk, VCFAMachineNetworkInterface
+    50-Generated-<area>.ps1 generated classes, one file per area (iaas, catalog, blueprint, ...)
+  Functions/Private/      connection registry, error conversion, resolvers, argument completers,
+                          ConvertTo-VCFAParameterHashtable (bodies and queries for generated commands)
+  Functions/Public/<service>/   hand-written, generated and inherited commands side by side
+  Formats/                PowerVCFA.Format.ps1xml (hand-written), PowerVCFA.Generated.Format.ps1xml
 tests/Unit/               Pester 5, offline (Invoke-RestMethod is mocked)
+                          PowerVCFA.Tests.ps1 (hand-written), Generated.Tests.ps1 (one test per generated method and command)
 tools/                    build, Get-VCFAApiCoverage.ps1
+tools/codegen/            generate.py, objects.py (the object table)
+docs/generated-objects.md generated reference: every generated class, method and command
 ```
+
+### Hand-written and generated code
+
+The objects people use most (connections, requests, projects, deployments, machines and their parts) are written by hand: they route machine operations through day-2 actions, resolve names, and have hand-tuned commands. Every other object comes from `tools/codegen/generate.py`:
+
+- **The object table** (`objects.py`) names each object (its collection path, class name, command noun) and holds the overrides the OpenAPI documents cannot express: method and command names, query values that become method arguments, operations to skip, extra PowerShell members (such as `VCFAApproval.Approve()`), and commands not to generate.
+- **Classes.** Typed properties come from the schema of the item GET response. Methods: static `Get`, `Query` and `Create`; `Update(changes)`; `Delete()`; and one method per other operation. An object under another one (block-device snapshots, blueprint versions) has a `<Parent>Id` property and a `Get<Parent>()` method, and the parent has `Get<Children>()` and `New<Child>()`. Operations that return a request tracker return `VCFAIaasRequest`.
+- **Update semantics.** For a PATCH the changes are sent, plus required fields copied from `ExtensionData`. For a PUT, which replaces the whole object, the current object is sent with the changes applied.
+- **Commands.** `Get-` (by name with wildcards, by `-Id`, with the API's list filters), `New-` (parameters from the create body, or `-Specification`), `Set-` (`-Changes` or typed parameters), `Remove-`, and one command per other operation. All take the objects from the pipeline, support `-WhatIf`/`-Confirm` when they change something, and `-WaitForCompletion` when the API returns a request.
+- **Collisions.** A hand-written command (one with a `# VCFA-API:` annotation) is never overwritten. An inherited PowervRA `Get-` or `Remove-` command is replaced by the generated one, which takes the same `-Id` and `-Name`. Inherited `New-`, `Update-` and `Resize-` commands are kept: the table's `nocmd` stops the generator writing a duplicate.
+- **Coverage.** The generator reports every operation in the documents that no class or command covers. `objects.py` lists the operations left out on purpose and why (sign-in, the UI's form renderer, service health); they appear in `docs/generated-objects.md`.
 
 ### Why the loader reads the class files as one script
 
 PowerShell parses each `.ps1` file separately. A class that refers to a class in another file, such as `[VCFADeployment] GetDeployment()` on `VCFAMachine`, would fail to parse. The loader joins `Classes/*.ps1` and runs the result as one script block, so circular references (Machine ↔ Deployment ↔ Project) work.
 
 Types defined this way are not exported by `using module`. The loader registers every class and enum as a **type accelerator**, so `[VCFAMachine]` works after a plain `Import-Module`. This is the approach `about_Classes` documents, and `OnRemove` removes the accelerators again.
+
+The function files are joined and run as one script block too: dot-sourcing nearly 500 files one at a time took about 8 seconds on Windows PowerShell 5.1, against under 2 seconds joined. Set `$env:POWERVCFA_DEBUG_LOAD = 1` before importing to dot-source them one by one, so errors and breakpoints point at the right file.
+
+Both script blocks get a unique last line on every import. PowerShell caches the classes compiled from a script block by its text, and cached classes stay bound to the module instance that first loaded them. Without the line, `Import-Module -Force` would reuse classes whose methods still call the old instance's commands.
 
 The release build copies the same files. There is no concatenation step, so development and release load the module the same way.
 
@@ -45,14 +67,24 @@ VCFAConnection                        Server, User, ApiVersion, TokenExpiresAt, 
                                       Request / Get / GetPages / GetItems / BuildUri / RefreshAccessToken
 VCFAObject                            Id, Name, Server, ExtensionData, (hidden) Connection; Refresh()
  ├─ VCFAProject
+ ├─ VCFAProjectZoneAssignment         a cloud zone's limits and use in one project
  ├─ VCFADeployment
  ├─ VCFADeploymentResource
  ├─ VCFADeploymentAction
+ ├─ VCFADeploymentUserEvent           one entry of a deployment's history
  ├─ VCFAMachine
+ ├─ VCFAMachineSnapshot               ┐
+ ├─ VCFAMachineDisk                   ├ hold a hidden reference to their VCFAMachine
+ ├─ VCFAMachineNetworkInterface       ┘
+ ├─ VCFARequestEvent                  GetLogs() -> VCFARequestLogEntry (a plain class)
  └─ VCFARequest                       State (VCFARequestState), Status (raw), Message; Wait(), IsComplete(), IsSuccessful()
-     ├─ VCFAIaasRequest               /iaas/api/request-tracker
-     └─ VCFADeploymentRequest         /deployment/api/requests; Cancel(), Dismiss()
+     ├─ VCFAIaasRequest               /iaas/api/request-tracker; GetMachines(), Remove()
+     └─ VCFADeploymentRequest         /deployment/api/requests; Cancel(), Dismiss(), GetEvents(), GetLogs()
 ```
+
+Objects that only exist under a machine (snapshots, disks, network interfaces) keep a hidden
+reference to the machine they were read from. Their methods call the machine's methods, so
+`$Snapshot.Remove()` follows the same route as `$Machine.RemoveSnapshot($Id)`.
 
 ### Rules for a new class
 
@@ -65,6 +97,10 @@ VCFAObject                            Id, Name, Server, ExtensionData, (hidden) 
 7. Number the file so base classes load first, and add a table view to `Formats/PowerVCFA.Format.ps1xml`.
 
 Note: `[Nullable[datetime]]` properties come back unwrapped. Use `$x.CreatedAt.ToLocalTime()`, not `$x.CreatedAt.Value...`.
+
+Note: PowerShell turns `$null` into `""` when it passes it to a `[string]` method parameter. A method that treats `$null` as "leave unchanged", such as `Update($NewName, $Description)`, must type that parameter `[object]`. Otherwise every call would clear the field.
+
+Note: do not name variables or parameters after automatic variables (`$Event`, `$Matches`, `$Input`, `$Args`). Inside class methods, also do not assign to a local variable that has the same name as a property; Windows PowerShell refuses to parse it.
 
 ## Cmdlets
 
@@ -108,7 +144,11 @@ The day-2 route has three steps:
 
 Cmdlets look up machines given by `-Id`, rather than building a stub object, because the route depends on `deploymentId`.
 
-**To verify against a live server:** the resource properties used for matching, the action ids on each cloud type (vSphere, AWS, Azure, GCP), and the resize and snapshot input names. They follow vRA 8.x. Adjust the candidates in `30-VCFAMachine.ps1` if VCF Automation 9 differs.
+Snapshot revert and delete pass the snapshot to the action through the first input the schema names out of `snapshotId`, `snapshot`, `id`, `snapshotName` and `name`. For the last two the snapshot's name is sent rather than its id. Deleting a deployed machine deletes its deployment resource (`DELETE /deployment/api/deployments/{id}/resources/{rid}`), which the server runs as a Delete day-2 action.
+
+**Operations that always use the IaaS API.** Disk attach and detach, network interface changes, `Update()` (description, tags, custom properties), `Unregister()` and `Create()` use the IaaS API on every route. Day-2 disk actions create new disks and take provider-specific inputs, and the other operations have no day-2 equivalent. The cmdlets' help says that policies do not govern them.
+
+**To verify against a live server:** the resource properties used for matching, the action ids on each cloud type (vSphere, AWS, Azure, GCP), the resize and snapshot input names, and the `_links.'network-interfaces'` entry that `GetNetworkInterfaces()` reads (the API has no list endpoint for interfaces). They follow vRA 8.x. Adjust the candidates in `30-VCFAMachine.ps1` if VCF Automation 9 differs.
 
 ## Connection layer
 
@@ -121,7 +161,7 @@ Cmdlets look up machines given by `-Id`, rather than building a stub object, bec
 ## Known quirks
 
 - **Editor and PSScriptAnalyzer report "Unable to find type"** in class files, because each file is analysed on its own. `TypeNotFound` is excluded in `tools/PSScriptAnalyzerSettings.psd1`. The module itself loads correctly.
-- **Reloading after changing a class.** `Import-Module -Force` defines new types. Objects created before the reload belong to the old types and will not bind to the new parameters. Start a new session after changing classes.
+- **Reloading after changing a class.** `Import-Module -Force` defines new types. Objects created before the reload belong to the old types and will not bind to the new parameters, and type names your session already resolved keep pointing at the old types. Start a new session after changing classes. For the same reason, the test files import the module only if it is not loaded yet: Pester runs them all in one process.
 - **`-ErrorVariable` also captures exceptions a cmdlet caught internally**, in addition to the record the cmdlet wrote. This is PowerShell behaviour. Tests read the last record.
 
 ## Porting an inherited PowervRA command
@@ -135,12 +175,11 @@ Cmdlets look up machines given by `-Id`, rather than building a stub object, bec
 
 | Phase | Area | Classes |
 |---|---|---|
-| 1 ✅ | core, deployments, machines, projects, requests | see above |
-| 2 | catalog | CatalogItem (`Request()`), CatalogSource, Entitlement; DeploymentRequest events and logs |
-| 3 | iaas infrastructure | CloudAccount, CloudZone, FlavorProfile, ImageProfile, StorageProfile, NetworkProfile, Network, IPRange, SecurityGroup, LoadBalancer, Disk, Tag, fabric objects |
-| 4 | templates and forms | Blueprint/Template (`Release()`, `Validate()`, `Deploy()`), PropertyGroup, CustomForm |
-| 5 | extensibility and governance | AbxAction (`Run()`), ApprovalRequest (`Approve()`, `Reject()`), Policy, DeploymentLimit |
-| 6 | the rest | Kubernetes (cmx), content sources, onboarding/relocation, pricing, identity |
+| 1 ✅ | core, deployments, machines, projects, requests | see above, including snapshots, disks, network interfaces, zone assignments, principals, request events and logs |
+| 2 ✅ (generated) | catalog, iaas infrastructure, templates and forms, extensibility and governance, Kubernetes, content, onboarding, pricing, identity | 108 classes; see docs/generated-objects.md |
+| 3 | live testing | check the generated classes against a VCF Automation 9 server: response shapes, required update fields, which operations return requests |
+| 4 | hand-tuning | promote the most-used generated objects to hand-written classes where they need more than the API gives (for example, block-device resize through a deployment day-2 action when the disk belongs to a deployment) |
+| 5 | inherited commands | replace the 21 remaining PowervRA commands, or make them thin wrappers over the generated classes |
 
 ## Open questions
 

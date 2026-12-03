@@ -9,7 +9,8 @@ function Get-VCFADeployment {
     Get deployments as VCFADeployment objects. Every page of results is returned.
 
     Methods: GetResources(), GetMachines(), GetProject(), GetRequests(), GetActions(), GetAction(id),
-    InvokeAction(id[, inputs[, reason]]), PowerOn(), PowerOff(), Delete(), Refresh()
+    InvokeAction(id[, inputs[, reason]]), GetResource(id), GetUserEvents(), GetExpenseHistory(),
+    Update(newName, description), PowerOn(), PowerOff(), Delete(), Refresh()
 
     .PARAMETER Id
     The Id of the deployment

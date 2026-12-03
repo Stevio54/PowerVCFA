@@ -69,9 +69,64 @@ class VCFADeployment : VCFAObject {
         return [VCFAProject]::Get($this.Connection, $this.ProjectId)
     }
 
-    [VCFADeploymentRequest[]] GetRequests() {
+    [VCFADeploymentResource] GetResource([string]$ResourceId) {
+        return [VCFADeploymentResource]::new($this.Connection.Get("/deployment/api/deployments/$($this.Id)/resources/$ResourceId"), $this.Connection, $this.Id)
+    }
+
+    [VCFADeploymentRequest[]] GetRequests() { return $this.GetRequests($false) }
+
+    # --- $InProgressOnly: only requests that have not finished
+    [VCFADeploymentRequest[]] GetRequests([bool]$InProgressOnly) {
         $Connection = $this.Connection
-        return @($Connection.GetItems("/deployment/api/deployments/$($this.Id)/requests", $null) | ForEach-Object { [VCFADeploymentRequest]::new($_, $Connection) })
+        $Query = @{}
+        if ($InProgressOnly) { $Query.inprogressRequests = $true }
+        return @($Connection.GetItems("/deployment/api/deployments/$($this.Id)/requests", $Query) | ForEach-Object { [VCFADeploymentRequest]::new($_, $Connection) })
+    }
+
+    # --- The deployment's history: one entry per request, with its inputs, outputs and status
+    [VCFADeploymentUserEvent[]] GetUserEvents() {
+        $Connection = $this.Connection
+        $DeploymentId = $this.Id
+        return @($Connection.GetItems("/deployment/api/deployments/$DeploymentId/userEvents", $null) | ForEach-Object { [VCFADeploymentUserEvent]::new($_, $Connection, $DeploymentId) })
+    }
+
+    [psobject[]] GetExpenseHistory() { return $this.GetExpenseHistory($null, $null, $null) }
+
+    # --- $From / $To: optional range. $Interval: the server's bucket size, e.g. DAILY, WEEKLY, MONTHLY.
+    # --- Returns one row per bucket: Timestamp, Value, Currency, Interval
+    [psobject[]] GetExpenseHistory([Nullable[datetime]]$From, [Nullable[datetime]]$To, [string]$Interval) {
+        $Query = @{}
+        if ($From) { $Query.from = $From.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+        if ($To) { $Query.to = $To.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+        if ($Interval) { $Query.interval = $Interval }
+        $History = $this.Connection.Request('GET', "/deployment/api/deployments/$($this.Id)/expense-history", $Query, $null)
+        $DeploymentName = $this.Name
+        return @($History.data | Where-Object { $null -ne $_ } | ForEach-Object {
+            [pscustomobject]@{
+                PSTypeName = 'VCFADeploymentExpense'
+                Deployment = $DeploymentName
+                Timestamp  = [VCFAObject]::ToDate($_.timestamp)
+                Value      = $_.value
+                Currency   = $History.currency
+                Interval   = $History.interval
+            }
+        })
+    }
+
+    # ============================================================================ changes
+
+    # --- Rename or re-describe the deployment. $null leaves a field unchanged.
+    [VCFADeployment] Update([string]$NewName, [object]$Description) { return $this.Update($NewName, $Description, $null) }
+
+    [VCFADeployment] Update([string]$NewName, [object]$Description, [string]$IconId) {
+        $Body = @{}
+        if ($NewName) { $Body.name = $NewName }
+        if ($null -ne $Description) { $Body.description = $Description }
+        if ($IconId) { $Body.iconId = $IconId }
+        if ($Body.Count -eq 0) { return $this }
+        $this.Connection.Request('PATCH', "/deployment/api/deployments/$($this.Id)", $null, $Body) | Out-Null
+        $this.Refresh()
+        return $this
     }
 
     # ============================================================================ day-2 actions
@@ -113,6 +168,18 @@ class VCFADeployment : VCFAObject {
         return [VCFADeployment]::new($Data, $Connection)
     }
 
+    # --- True when a deployment with this name exists (names are unique per organization)
+    static [bool] NameExists([VCFAConnection]$Connection, [string]$Name) {
+        try {
+            $Connection.Get("/deployment/api/deployments/names/$([uri]::EscapeDataString($Name))") | Out-Null
+            return $true
+        }
+        catch {
+            if ([VCFAObject]::IsHttpStatus($_, 404)) { return $false }
+            throw
+        }
+    }
+
     # --- $Query: deployment API list parameters, e.g. @{ projects = 'id'; status = 'CREATE_FAILED'; search = 'web' }
     static [VCFADeployment[]] Query([VCFAConnection]$Connection, [hashtable]$Query) {
         $Merged = @{ expandProject = $true; expandLastRequest = $true }
@@ -152,6 +219,33 @@ class VCFADeploymentResource : VCFAObject {
 
     [VCFADeployment] GetDeployment() { return [VCFADeployment]::Get($this.Connection, $this.DeploymentId) }
 
+    # --- The iaas machine behind a machine resource ($null for other resource types)
+    [VCFAMachine] GetMachine() {
+        if ($this.Type -notmatch 'Machine|Instance') { return $null }
+        $MachineId = $null
+        if ($null -ne $this.Properties) {
+            $MachineId = $this.Properties.resourceId
+            if (-not $MachineId -and "$($this.Properties.resourceLink)" -like '*/machines/*') { $MachineId = [VCFAObject]::IdFromLink($this.Properties.resourceLink) }
+        }
+        if ($MachineId) { return [VCFAMachine]::Get($this.Connection, $MachineId) }
+        $ResourceName = if ($null -ne $this.Properties) { $this.Properties.resourceName } else { $this.Name }
+        $Candidates = @([VCFAMachine]::Query($this.Connection, "deploymentId eq '$($this.DeploymentId)'") | Where-Object { $_.Name -eq $ResourceName })
+        if ($Candidates.Count -eq 1) { return $Candidates[0] }
+        return $null
+    }
+
+    # --- Requests (create, day-2 actions) that targeted this resource
+    [VCFADeploymentRequest[]] GetRequests() {
+        $Connection = $this.Connection
+        return @($Connection.GetItems("/deployment/api/resources/$($this.Id)/requests", $null) | ForEach-Object { [VCFADeploymentRequest]::new($_, $Connection) })
+    }
+
+    # --- Delete the resource. The server runs this as a Delete day-2 action, so policies apply.
+    [VCFADeploymentRequest] Delete() {
+        $Response = $this.Connection.Request('DELETE', "/deployment/api/deployments/$($this.DeploymentId)/resources/$($this.Id)", $null, $null)
+        return [VCFADeploymentRequest]::new($Response, $this.Connection)
+    }
+
     [VCFADeploymentAction[]] GetActions() {
         return [VCFADeploymentAction]::List($this.Connection, $this.DeploymentId, $this.Id)
     }
@@ -166,6 +260,18 @@ class VCFADeploymentResource : VCFAObject {
 
     [VCFADeploymentRequest] InvokeAction([string]$ActionId, [hashtable]$Inputs, [string]$Reason) {
         return $this.GetAction($ActionId).Invoke($Inputs, $Reason)
+    }
+
+    # ============================================================================ lookups
+
+    static [VCFADeploymentResource] Get([VCFAConnection]$Connection, [string]$Id) {
+        return [VCFADeploymentResource]::new($Connection.Get("/deployment/api/resources/$Id"), $Connection)
+    }
+
+    # --- Resources across all deployments. $Query: deployment API parameters, e.g.
+    # --- @{ resourceTypes = 'Cloud.vSphere.Machine'; projects = '<id>'; search = 'web'; tags = 'env:prod' }
+    static [VCFADeploymentResource[]] Query([VCFAConnection]$Connection, [hashtable]$Query) {
+        return @($Connection.GetItems('/deployment/api/resources', $Query) | ForEach-Object { [VCFADeploymentResource]::new($_, $Connection) })
     }
 }
 

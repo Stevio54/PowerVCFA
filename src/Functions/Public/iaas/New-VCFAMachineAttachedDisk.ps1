@@ -1,205 +1,113 @@
-﻿function New-VCFAMachineAttachedDisk {
+# VCFA-API: POST /iaas/api/machines/{id}/disks
+function New-VCFAMachineAttachedDisk {
 <#
     .SYNOPSIS
-    Retrieve a VCFA Machine's Disks
+    Attach existing block devices (disks) to machines
 
     .DESCRIPTION
-    Retrieve the disks for a VCFA Machine
+    Attaches block devices, for example from New-VCFAVirtualDisk, to machines through the iaas API.
+    Day-2 policies do not govern this call. To add a disk through a deployment's day-2 action, use
+    Invoke-VCFADeploymentAction on the machine's resource.
+
+    .PARAMETER Machine
+    Machines from Get-VCFAMachine. Accepts pipeline input.
 
     .PARAMETER Id
-    The ID of the VCFA Machine
+    The Id of the machine
 
     .PARAMETER Name
-    The Name of the VCFA Machine
+    The name of the machine
 
-    .PARAMETER blockDeviceId
-    The Id of the individual Disk to attach (Block Device ID)
+    .PARAMETER BlockDeviceId
+    The ids of the block devices to attach
 
     .PARAMETER DeviceName
-    The name we wish to give the device as we attach it to the machine
+    Names for the attached disks, in the same order as -BlockDeviceId
 
     .PARAMETER DeviceDescription
-    A description we can associate with the disk after attaching it to the machine
+    Descriptions for the attached disks, in the same order as -BlockDeviceId
 
     .PARAMETER WaitForCompletion
-    If this flag is added, this function will wait for the request to complete and will return the created Virtual Disk
+    Wait for each request to finish and return the refreshed machine instead of the request
 
     .PARAMETER CompletionTimeout
-    The default of this paramter is 2 minutes (120 seconds), but this parameter can be overriden here
+    Seconds to wait with -WaitForCompletion. Default 120.
 
     .PARAMETER Force
-    Force this change
+    Do not ask for confirmation
+
+    .PARAMETER Server
+    The connection to use with -Id or -Name. Defaults to the default connection.
 
     .OUTPUTS
-    System.Management.Automation.PSObject.
+    VCFAIaasRequest, or VCFAMachine with -WaitForCompletion
 
     .EXAMPLE
-    New-VCFAMachineAttachedDisk -Id 'b1dd48e71d74267559bb930934470' -BlockDeviceId'123456'
+    New-VCFAMachineAttachedDisk -Id 'b1dd48e71d74267559bb930934470' -BlockDeviceId '123456'
 
     .EXAMPLE
-    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId'123456'
+    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId '123456' -WaitForCompletion -CompletionTimeout 300
 
     .EXAMPLE
-    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId'123456' -WaitForCompletion
+    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId '123456' -DeviceName 'Disk 17' -DeviceDescription 'This is a disk attached from script'
 
     .EXAMPLE
-    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId'123456' -WaitForCompletion -CompletionTimeout 300
-
-    .EXAMPLE
-    New-VCFAMachineAttachedDisk -Name 'iaas01' -BlockDeviceId'123456' -DeviceName 'Disk 17' -DeviceDescription 'This is a disk attached from script'
-
+    $Machine.AttachDisk('123456').Wait()
 #>
-[CmdletBinding(SupportsShouldProcess,ConfirmImpact="High",DefaultParameterSetName="ByName")][OutputType('System.Management.Automation.PSObject')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'WaitForCompletion',Justification = 'False positive as rule does not scan child scopes')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'CompletionTimeout',Justification = 'False positive as rule does not scan child scopes')]
+[CmdletBinding(DefaultParameterSetName="ByMachine", SupportsShouldProcess, ConfirmImpact='High')][OutputType([VCFAIaasRequest], [VCFAMachine])]
 
     Param (
+        [Parameter(Mandatory=$true, ValueFromPipeline=$true, ParameterSetName="ByMachine")]
+        [VCFAMachine[]]$Machine,
 
-        [Parameter(Mandatory=$true,ValueFromPipeline=$true,ValueFromPipelineByPropertyName=$true,ParameterSetName="ById")]
+        [Parameter(Mandatory=$true, ParameterSetName="ById")]
+        [Alias('MachineId')]
         [ValidateNotNullOrEmpty()]
-        [String]$Id,
+        [String[]]$Id,
 
-        [Parameter(Mandatory=$true,ParameterSetName="ByName")]
+        [Parameter(Mandatory=$true, ParameterSetName="ByName")]
         [ValidateNotNullOrEmpty()]
-        [String]$Name,
+        [String[]]$Name,
 
-        [Parameter(Mandatory=$true,ParameterSetName="ByName")]
-        [Parameter(Mandatory=$true,ParameterSetName="ById")]
+        [Parameter(Mandatory=$true)]
         [ValidateNotNullOrEmpty()]
         [String[]]$BlockDeviceId,
 
-        [Parameter(Mandatory=$false)]
-        [ValidateNotNullOrEmpty()]
+        [Parameter()]
         [String[]]$DeviceName,
 
-        [Parameter(Mandatory=$false)]
-        [ValidateNotNullOrEmpty()]
+        [Parameter()]
         [String[]]$DeviceDescription,
 
         [Parameter()]
-        [switch]$WaitForCompletion,
+        [Switch]$WaitForCompletion,
 
         [Parameter()]
-        [int]$CompletionTimeout = 120,
+        [Int]$CompletionTimeout = 120,
 
         [Parameter()]
-        [switch]$Force
+        [Switch]$Force,
 
+        [Parameter(ParameterSetName="ById")]
+        [Parameter(ParameterSetName="ByName")]
+        [Object]$Server
     )
-    Begin {
 
-        $APIUrl = "/iaas/api/machines"
-
-        function CalculateOutput([String[]]$BlockDeviceId,[int]$CompletionTimeout,[switch]$WaitForCompletion,[PSCustomObject]$RestResponse) {
-
-            if ($WaitForCompletion.IsPresent) {
-                # if the wait for completion flag is given, the output will be different, we will wait here
-                # we will use the built-in function to check status
-                $ElapsedTime = 0
-                    do {
-                        $RequestResponse = Get-VCFARequest -RequestId $RestResponse.id
-                        if ($RequestResponse.Status -eq "FINISHED") {
-                            foreach ($Resource in $RequestResponse.Resources) {
-                                $Response = Invoke-VCFARestMethod -URI "$Resource/disks/$BlockDeviceId" -Method GET
-                                [PSCustomObject]@{
-                                    Name = $Response.name
-                                    Status = $Response.status
-                                    Owner = $Response.owner
-                                    ExternalRegionId = $Response.externalRegionId
-                                    ExternalZoneId = $Response.externalZoneId
-                                    Description = $Response.description
-                                    Tags = $Response.tags
-                                    CapacityInGB = $Response.capacityInGB
-                                    CloudAccountIDs = $Response.cloudAccountIds
-                                    ExternalId = $Response.externalId
-                                    Id = $Response.id
-                                    DateCreated = $Response.createdAt
-                                    LastUpdated = $Response.updatedAt
-                                    OrganizationId = $Response.orgId
-                                    Properties = $Response.customProperties
-                                    ProjectId = $Response.projectId
-                                    Persistent = $Response.persistent
-                                    RequestId = $Response.id
-                                    RequestStatus = "FINISHED"
-                                }
-                            }
-                            break # leave loop as we are done here
-                        }
-                        $ElapsedTime += 5
-                        Start-Sleep -Seconds 5
-                    } while ($ElapsedTime -lt $CompletionTimeout)
-
-                    if ($ElapsedTime -gt $CompletionTimeout -or $ElapsedTime -eq $CompletionTimeout) {
-                        # we have errored out
-                        [PSCustomObject]@{
-                            Name = $RestResponse.name
-                            Progress = $RestResponse.progress
-                            Resources = $RestResponse.resources
-                            RequestId = $RestResponse.id
-                            Message = "We waited for completion, but we hit a timeout at $CompletionTimeout seconds. You may use Get-VCFARequest -RequestId $($RestResponse.id) to continue checking status. Here was the original response: $($RestResponse.message)"
-                            RequestStatus = $RestResponse.status
-                        }
-                    }
-            } else {
-                [PSCustomObject]@{
-                    Name = $RestResponse.name
-                    Progress = $RestResponse.progress
-                    Resources = $RestResponse.resources
-                    RequestId = $RestResponse.id
-                    Message = $RestResponse.message
-                    RequestStatus = $RestResponse.status
-                }
-            }
-        }
-    }
     Process {
-
-        try {
-
-            $Body = @"
-                {
-                    "blockDeviceId": "$($BlockDeviceId)",
-                    "name": "$($DeviceName)",
-                    "description": "$($DeviceDescription)"
+        foreach ($Target in (Resolve-VCFAMachine -Machine $Machine -Id $Id -Name $Name -Server $Server)) {
+            for ($Index = 0; $Index -lt $BlockDeviceId.Count; $Index++) {
+                $Device = $BlockDeviceId[$Index]
+                if (-not ($Force.IsPresent -or $PSCmdlet.ShouldProcess($Target.ToString(), "Attach block device $Device"))) { continue }
+                try {
+                    $DiskName = if ($Index -lt $DeviceName.Count) { $DeviceName[$Index] } else { $null }
+                    $DiskDescription = if ($Index -lt $DeviceDescription.Count) { $DeviceDescription[$Index] } else { $null }
+                    $Request = $Target.AttachDisk($Device, $DiskName, $DiskDescription)
+                    Complete-VCFARequest -Request $Request -Wait:$WaitForCompletion -TimeoutSeconds $CompletionTimeout -Target $Target
                 }
-"@
-            Write-Verbose -Message $Body
-
-            switch ($PsCmdlet.ParameterSetName) {
-
-                # --- Get Machine Attached Disk by its id
-                'ById' {
-                    if ($Force.IsPresent -or $PsCmdlet.ShouldProcess($Id)){
-                        # --- Check to see if the DiskId's were optionally present
-                        $RestResponse = Invoke-VCFARestMethod -URI "$APIUrl`/$Id`/disks" -Method GET -Body $Body
-
-                        CalculateOutput $BlockDeviceId $CompletionTimeout $WaitForCompletion $RestResponse
-                    }
-                    break
+                catch {
+                    $PSCmdlet.WriteError((ConvertTo-VCFAErrorRecord -ErrorRecord $_ -TargetObject $Target))
                 }
-
-                # --- Get Machine Attached Disk by its name
-                # --- Will need to retrieve the machine first, then use ID to get final output
-                'ByName' {
-                    if ($Force.IsPresent -or $PsCmdlet.ShouldProcess($Name)){
-                        $MachineResponse = Invoke-VCFARestMethod -URI "$APIUrl`?`$filter=name eq '$Name'`&`$select=id" -Method GET
-                        $MachineId = $MachineResponse.content[0].id
-
-                        $RestResponse = Invoke-VCFARestMethod -URI "$APIUrl`/$MachineId`/disks" -Method POST -Body $Body
-
-                        CalculateOutput $BlockDeviceId $CompletionTimeout $WaitForCompletion $RestResponse
-                    }
-                    break
-                }
-
             }
         }
-        catch [Exception]{
-
-            throw
-        }
-    }
-    End {
-
     }
 }

@@ -9,8 +9,9 @@
 
 BeforeAll {
     $ModulePath = if ($env:POWERVCFA_TEST_MANIFEST) { $env:POWERVCFA_TEST_MANIFEST } else { "$PSScriptRoot/../../src/PowerVCFA.psd1" }
-    Get-Module PowerVCFA | Remove-Module -Force
-    Import-Module $ModulePath -Force
+    # --- Import once per process. Pester runs every test file in one process, and a second import would
+    # --- compile a second set of classes that type names resolved earlier no longer match.
+    if (-not (Get-Module PowerVCFA)) { Import-Module $ModulePath }
 
     if (-not ('PowerVCFATest.HttpException' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -64,7 +65,7 @@ namespace PowerVCFATest {
 }
 
 AfterAll {
-    Get-Module PowerVCFA | Remove-Module -Force
+    Reset-TestConnections
 }
 
 # ================================================================================================
@@ -595,5 +596,545 @@ Describe 'Cmdlets' {
 
         @($Result).Count | Should -Be 1
         Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.OriginalString -like 'https://vcfa.test/iaas/api/cloud-accounts*' }
+    }
+}
+
+# ================================================================================================
+Describe 'Machine snapshots, disks, network interfaces and changes' {
+
+    BeforeEach {
+        Reset-TestConnections
+        Connect-TestServer | Out-Null
+        Mock Start-Sleep -ModuleName PowerVCFA { }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'r9'; status = 'INPROGRESS' } }
+        $Script:Machine = New-TestObject VCFAMachine @{
+            id = 'm1'; name = 'web01'; tags = @([pscustomobject]@{ key = 'env'; value = 'dev' }, [pscustomobject]@{ key = 'temp'; value = '1' })
+            _links = [pscustomobject]@{ 'network-interfaces' = [pscustomobject]@{ hrefs = @('/iaas/api/machines/m1/network-interfaces/n2', '/iaas/api/machines/m1/network-interfaces/n1') } }
+        }
+    }
+
+    It 'lists snapshots from a plain array response' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/iaas/api/machines/m1/snapshots' } {
+            , @([pscustomobject]@{ id = 's1'; name = 'before-patching'; isCurrent = $true }, [pscustomobject]@{ id = 's2'; name = 'other' })
+        }
+
+        $Snapshots = $Script:Machine | Get-VCFAMachineSnapshot -SnapshotName 'before-*'
+
+        @($Snapshots).Count | Should -Be 1
+        $Snapshots | Should -BeOfType 'VCFAMachineSnapshot'
+        $Snapshots.MachineName | Should -Be 'web01'
+        $Snapshots.IsCurrent | Should -BeTrue
+    }
+
+    It 'reverts and deletes snapshots through the iaas API for a machine outside a deployment' {
+        $Snapshot = InModuleScope PowerVCFA -Parameters @{ Machine = $Script:Machine } {
+            param($Machine) [VCFAMachineSnapshot]::new([pscustomobject]@{ id = 's1'; name = 'snap' }, $Machine.Connection, $Machine)
+        }
+
+        $null = $Snapshot | Restore-VCFAMachineSnapshot -Force
+        $null = $Snapshot | Remove-VCFAMachineSnapshot -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/operations/revert/s1' }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/snapshots/s1' }
+    }
+
+    It 'lists disks and detaches one' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/disks' } {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'd1'; name = 'boot'; capacityInGB = 40 }, [pscustomobject]@{ id = 'd2'; name = 'data'; capacityInGB = 100; persistent = $true }); totalElements = 2 }
+        }
+
+        $Disk = $Script:Machine | Get-VCFAMachineDisk -DiskName 'data'
+        $null = $Disk | Remove-VCFAMachineAttachedDisk -Force
+
+        $Disk.CapacityGB | Should -Be 100
+        $Disk.Persistent | Should -BeTrue
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/disks/d2' }
+    }
+
+    It 'attaches block devices with names and descriptions in order' {
+        $null = $Script:Machine | New-VCFAMachineAttachedDisk -BlockDeviceId 'b1', 'b2' -DeviceName 'one', 'two' -DeviceDescription 'first' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Sent = if ($Body) { $Body | ConvertFrom-Json }
+            $Method -eq 'POST' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/disks' -and $Sent.blockDeviceId -eq 'b1' -and $Sent.name -eq 'one' -and $Sent.description -eq 'first'
+        }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Sent = if ($Body) { $Body | ConvertFrom-Json }
+            $Sent.blockDeviceId -eq 'b2' -and $Sent.name -eq 'two' -and -not $Sent.description
+        }
+    }
+
+    It 'reads network interfaces from the machine links, in device order' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -like '/iaas/api/machines/m1/network-interfaces/*' } {
+            $NicId = $Uri.AbsolutePath.Split('/')[-1]
+            [pscustomobject]@{ id = $NicId; name = "nic-$NicId"; deviceIndex = $(if ($NicId -eq 'n1') { 0 } else { 1 }); addresses = @('10.0.0.5') }
+        }
+
+        $Nics = $Script:Machine | Get-VCFAMachineNetworkInterface
+
+        $Nics.Id | Should -Be @('n1', 'n2')
+        $Nics[0].Addresses | Should -Be '10.0.0.5'
+    }
+
+    It 'changes the security groups of one interface by device index' {
+        $Nic = InModuleScope PowerVCFA -Parameters @{ Machine = $Script:Machine } {
+            param($Machine) [VCFAMachineNetworkInterface]::new([pscustomobject]@{ id = 'n2'; deviceIndex = 1 }, $Machine.Connection, $Machine)
+        }
+
+        $Result = $Nic | Set-VCFAMachineNetworkInterface -SecurityGroupId 'sg1', 'sg2' -Force
+
+        $Result | Should -BeOfType 'VCFAIaasRequest'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Sent = if ($Body) { $Body | ConvertFrom-Json }
+            $Uri.AbsolutePath -eq '/iaas/api/machines/m1/operations/change-security-groups' -and $Sent.id -eq 'm1' -and
+                $Sent.networkInterfaceSpecifications[0].deviceIndex -eq 1 -and ($Sent.networkInterfaceSpecifications[0].securityGroupIds -join ',') -eq 'sg1,sg2'
+        }
+    }
+
+    It 'Set-VCFAMachine merges -AddTag and -RemoveTag with the current tags and leaves the description alone' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'PATCH' } { [pscustomobject]@{ id = 'm1'; name = 'web01' } }
+
+        $Result = $Script:Machine | Set-VCFAMachine -AddTag @{ owner = 'team-a' } -RemoveTag 'temp' -Force
+
+        $Result | Should -BeOfType 'VCFAMachine'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Sent = $Body | ConvertFrom-Json
+            $Keys = @($Sent.tags | ForEach-Object { "$($_.key)=$($_.value)" }) -join ','
+            $Method -eq 'PATCH' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1' -and $Keys -eq 'env=dev,owner=team-a' -and $null -eq $Sent.PSObject.Properties['description']
+        }
+    }
+
+    It 'Remove-VCFAMachine deletes through the iaas API, with forceDelete, for a machine outside a deployment' {
+        $null = $Script:Machine | Remove-VCFAMachine -ForceDelete -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1' -and $Uri.Query -match 'forceDelete=true' }
+    }
+
+    It 'Unregister-VCFAMachine posts the unregister operation' {
+        $null = $Script:Machine | Unregister-VCFAMachine -Force
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1/operations/unregister' }
+    }
+
+    It 'New-VCFAMachine builds the specification and returns the new machine with -WaitForCompletion' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'POST' -and $Uri.AbsolutePath -eq '/iaas/api/machines' } {
+            [pscustomobject]@{ id = 'r1'; status = 'INPROGRESS' }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/iaas/api/request-tracker/r1' } {
+            [pscustomobject]@{ id = 'r1'; status = 'FINISHED'; resources = @('/iaas/api/machines/m5') }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/iaas/api/machines/m5' } { [pscustomobject]@{ id = 'm5'; name = 'test01' } }
+        $Project = New-TestObject VCFAProject @{ id = 'p1'; name = 'Dev' }
+
+        $Result = New-VCFAMachine -Name 'test01' -Project $Project -Flavor small -Image ubuntu -Tag @{ env = 'dev' } -Constraint 'zone:a', '~ssd:true' -BootConfig '#cloud-config' -WaitForCompletion
+
+        $Result | Should -BeOfType 'VCFAMachine'
+        $Result.Id | Should -Be 'm5'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'POST') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Sent.name -eq 'test01' -and $Sent.projectId -eq 'p1' -and $Sent.flavor -eq 'small' -and $Sent.image -eq 'ubuntu' -and
+                $Sent.tags[0].key -eq 'env' -and $Sent.constraints[0].mandatory -eq $true -and $Sent.constraints[1].mandatory -eq $false -and
+                $Sent.constraints[1].expression -eq 'ssd:true' -and $Sent.bootConfig.content -eq '#cloud-config'
+        }
+    }
+
+    It 'New-VCFAMachine needs a flavor and an image' {
+        $Project = New-TestObject VCFAProject @{ id = 'p1'; name = 'Dev' }
+        { New-VCFAMachine -Name 'x' -Project $Project -Image ubuntu } | Should -Throw '*Flavor*'
+    }
+}
+
+# ================================================================================================
+Describe 'Machine operations as day-2 actions: snapshots and delete' {
+
+    BeforeEach {
+        Reset-TestConnections
+        Connect-TestServer | Out-Null
+        $Script:Schemas = @{
+            'Cloud.vSphere.Machine.Snapshot.Revert' = [pscustomobject]@{ properties = [pscustomobject]@{ snapshotId = @{} } }
+            'Cloud.vSphere.Machine.Snapshot.Delete' = [pscustomobject]@{ properties = [pscustomobject]@{ snapshot = @{} } }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'r9'; status = 'INPROGRESS' } }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/resources' } {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'r1'; type = 'Cloud.vSphere.Machine'; properties = [pscustomobject]@{ resourceId = 'm1' } }); last = $true }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/resources/r1/actions' } {
+            , @([pscustomobject]@{ id = 'Cloud.vSphere.Machine.Snapshot.Revert' }, [pscustomobject]@{ id = 'Cloud.vSphere.Machine.Snapshot.Delete' })
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -like '/deployment/api/deployments/d1/resources/r1/actions/*' } {
+            $ActionId = $Uri.AbsolutePath.Split('/')[-1]
+            [pscustomobject]@{ id = $ActionId; valid = $true; schema = $Script:Schemas[$ActionId] }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -in 'POST', 'DELETE' -and $Uri.AbsolutePath -like '/deployment/api/deployments/d1/resources/r1*' } {
+            [pscustomobject]@{ id = 'q1'; status = 'INPROGRESS' }
+        }
+        $Script:Machine = New-TestObject VCFAMachine @{ id = 'm1'; name = 'web01'; deploymentId = 'd1' }
+    }
+
+    It 'reverts a snapshot with the snapshot id in the input the action schema names' {
+        $Request = $Script:Machine.RevertToSnapshot('s1')
+
+        $Request | Should -BeOfType 'VCFADeploymentRequest'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'POST') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Sent.actionId -eq 'Cloud.vSphere.Machine.Snapshot.Revert' -and $Sent.inputs.snapshotId -eq 's1'
+        }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 0 -Exactly -ParameterFilter { $Uri.AbsolutePath -like '/iaas/api/machines/m1/operations/*' }
+    }
+
+    It 'deletes a snapshot through the day-2 action' {
+        $null = $Script:Machine.RemoveSnapshot('s1')
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'POST') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Sent.actionId -eq 'Cloud.vSphere.Machine.Snapshot.Delete' -and $Sent.inputs.snapshot -eq 's1'
+        }
+    }
+
+    It 'deletes a deployed machine by deleting its deployment resource' {
+        $Request = $Script:Machine | Remove-VCFAMachine -Force
+
+        $Request | Should -BeOfType 'VCFADeploymentRequest'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/resources/r1' }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 0 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -like '/iaas/*' }
+    }
+
+    It 'deletes a deployed machine through the iaas API with -Route IaasApi' {
+        $null = $Script:Machine | Remove-VCFAMachine -Route IaasApi -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/machines/m1' }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 0 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -like '/deployment/*' }
+    }
+
+    It 'lists the requests that targeted the machine through its resource' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/resources/r1/requests' } {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'q7'; status = 'SUCCESSFUL' }); last = $true }
+        }
+
+        $Requests = $Script:Machine.GetRequests()
+
+        $Requests[0] | Should -BeOfType 'VCFADeploymentRequest'
+        $Requests[0].Id | Should -Be 'q7'
+    }
+}
+
+# ================================================================================================
+Describe 'Deployments, resources and request history' {
+
+    BeforeEach {
+        Reset-TestConnections
+        Connect-TestServer | Out-Null
+        Mock Start-Sleep -ModuleName PowerVCFA { }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'd1'; name = 'app' } }
+        $Script:Deployment = New-TestObject VCFADeployment @{ id = 'd1'; name = 'app'; description = 'old' }
+    }
+
+    It 'Set-VCFADeployment patches only the fields given' {
+        $null = $Script:Deployment | Set-VCFADeployment -NewName 'app-prod' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Uri.AbsolutePath -eq '/deployment/api/deployments/d1' -and $Sent.name -eq 'app-prod' -and $null -eq $Sent.PSObject.Properties['description']
+        }
+    }
+
+    It 'Set-VCFADeployment can clear the description' {
+        $null = $Script:Deployment | Set-VCFADeployment -Description '' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $null -ne $Sent.PSObject.Properties['description'] -and $Sent.description -eq ''
+        }
+    }
+
+    It 'Test-VCFADeploymentName is true for 200 and false for 404' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/deployments/names/taken' } { [pscustomobject]@{ name = 'taken' } }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/deployments/names/free' } { throw (New-HttpError -StatusCode 404 -Body '{"message":"Not found"}') }
+
+        Test-VCFADeploymentName -Name 'taken' | Should -BeTrue
+        Test-VCFADeploymentName -Name 'free' | Should -BeFalse
+    }
+
+    It 'Test-VCFADeploymentName reports other errors' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { throw (New-HttpError -StatusCode 500 -Body '{"message":"boom"}') }
+
+        $Result = Test-VCFADeploymentName -Name 'x' -ErrorVariable Problems -ErrorAction SilentlyContinue
+
+        $Result | Should -BeNullOrEmpty
+        $Problems[-1].Exception.Message | Should -Match 'boom'
+    }
+
+    It 'Get-VCFADeploymentHistory returns user events' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'e1'; name = 'Create'; requestId = 'q1'; status = 'SUCCESSFUL'; inputs = [pscustomobject]@{ size = 'small' } }); last = $true }
+        }
+
+        $Events = $Script:Deployment | Get-VCFADeploymentHistory
+
+        $Events[0] | Should -BeOfType 'VCFADeploymentUserEvent'
+        $Events[0].Inputs.size | Should -Be 'small'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/userEvents' }
+    }
+
+    It 'Get-VCFADeploymentExpense returns one row per interval' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA {
+            [pscustomobject]@{ interval = 'MONTHLY'; currency = 'USD'; data = @([pscustomobject]@{ timestamp = '2026-10-01T00:00:00Z'; value = 12.5 }, [pscustomobject]@{ timestamp = '2026-11-01T00:00:00Z'; value = 13 }) }
+        }
+
+        $Rows = $Script:Deployment | Get-VCFADeploymentExpense -From ([datetime]'2026-09-01') -Interval MONTHLY
+
+        @($Rows).Count | Should -Be 2
+        $Rows[0].Currency | Should -Be 'USD'
+        $Rows[0].Value | Should -Be 12.5
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/expense-history' -and $Uri.Query -match 'interval=MONTHLY' -and $Uri.Query -match 'from=2026-0' }
+    }
+
+    It 'Get-VCFADeploymentResource searches across deployments' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ content = @([pscustomobject]@{ id = 'r1'; type = 'Cloud.vSphere.Disk'; deploymentId = 'd1' }); last = $true } }
+
+        $Resources = Get-VCFADeploymentResource -ResourceType 'Cloud.vSphere.Disk' -Tag 'env:prod'
+
+        $Resources[0].DeploymentId | Should -Be 'd1'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/resources' -and $Uri.OriginalString -match 'resourceTypes=Cloud.vSphere.Disk' -and $Uri.OriginalString -match 'tags=env%3Aprod' }
+    }
+
+    It 'Remove-VCFADeploymentResource deletes the resource from its deployment' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'q1'; status = 'PENDING' } }
+        $Resource = New-TestObject VCFADeploymentResource @{ id = 'r1'; type = 'Cloud.vSphere.Disk'; deploymentId = 'd1' }
+
+        $Request = $Resource | Remove-VCFADeploymentResource -Force
+
+        $Request | Should -BeOfType 'VCFADeploymentRequest'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/resources/r1' }
+    }
+
+    It 'Get-VCFADeploymentRequest -InProgress asks for unfinished requests only' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ content = @(); last = $true } }
+
+        $null = $Script:Deployment | Get-VCFADeploymentRequest -InProgress
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/deployments/d1/requests' -and $Uri.Query -match 'inprogressRequests=true' }
+    }
+
+    It 'reads request logs in slices until a row says eof' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/requests/q1/events' } {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'e1'; name = 'Run ABX'; hasLogs = $true }, [pscustomobject]@{ id = 'e2'; name = 'Done'; hasLogs = $false }); last = $true }
+        }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/requests/q1/events/e1/logs' } {
+            if ($Uri.Query -match 'sinceRow=0') {
+                return [pscustomobject]@{ content = @([pscustomobject]@{ message = 'one'; rownum = 0 }, [pscustomobject]@{ message = 'two'; rownum = 1 }); last = $false }
+            }
+            [pscustomobject]@{ content = @([pscustomobject]@{ message = 'three'; rownum = 2; eof = $true }); last = $false }
+        }
+        $Request = New-TestObject VCFADeploymentRequest @{ id = 'q1'; status = 'FAILED' }
+
+        $Lines = $Request | Get-VCFADeploymentRequestLog
+
+        $Lines.Message | Should -Be @('one', 'two', 'three')
+        $Lines[0].EventName | Should -Be 'Run ABX'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Uri.Query -match 'sinceRow=2' }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 0 -Exactly -ParameterFilter { $Uri.AbsolutePath -like '*/events/e2/logs' }
+    }
+
+    It 'Stop-VCFADeploymentRequest cancels and Hide-VCFADeploymentRequest dismisses' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'q1'; status = 'ABORTED' } }
+        $Request = New-TestObject VCFADeploymentRequest @{ id = 'q1'; status = 'INPROGRESS' }
+
+        $null = $Request | Stop-VCFADeploymentRequest -Force
+        $null = $Request | Hide-VCFADeploymentRequest -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri.AbsolutePath -eq '/deployment/api/requests/q1' -and $Uri.Query -match 'action=cancel' }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri.Query -match 'action=dismiss' }
+    }
+
+    It 'Remove-VCFARequest deletes the request tracker record' {
+        $null = Remove-VCFARequest -Id 'r5' -Force
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/request-tracker/r5' }
+    }
+}
+
+# ================================================================================================
+Describe 'Projects' {
+
+    BeforeEach {
+        Reset-TestConnections
+        Connect-TestServer | Out-Null
+        Mock Start-Sleep -ModuleName PowerVCFA { }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ id = 'p1'; name = 'Eng' } }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/iaas/api/projects/p1/zones' -and $Method -eq 'GET' } {
+            [pscustomobject]@{ content = @(
+                [pscustomobject]@{ id = 'za'; zoneId = 'z1'; priority = 0; maxNumberInstances = 10; allocatedInstancesCount = 4 }
+                [pscustomobject]@{ id = 'zb'; zoneId = 'z2'; priority = 1 }
+            ); totalElements = 2 }
+        }
+        $Script:Project = New-TestObject VCFAProject @{ id = 'p1'; name = 'Eng' }
+    }
+
+    It 'New-VCFAProject sends users as objects and only the fields given' {
+        $Result = New-VCFAProject -Name 'Eng' -Administrators 'a@corp' -Members 'm1@corp', 'm2@corp' -Zones @{ zoneId = 'z1'; priority = 0 } -SharedResources
+
+        $Result | Should -BeOfType 'VCFAProject'
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'POST') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Uri.AbsolutePath -eq '/iaas/api/projects' -and $Sent.name -eq 'Eng' -and $Sent.administrators[0].email -eq 'a@corp' -and
+                ($Sent.members.email -join ',') -eq 'm1@corp,m2@corp' -and $Sent.zoneAssignmentConfigurations[0].zoneId -eq 'z1' -and
+                $Sent.sharedResources -eq $true -and $null -eq $Sent.PSObject.Properties['viewers'] -and $null -eq $Sent.PSObject.Properties['description']
+        }
+    }
+
+    It 'Set-VCFAProject sends the current name with the change, as the API requires' {
+        $null = $Script:Project | Set-VCFAProject -OperationTimeout 3600 -SharedResources 'false' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Uri.AbsolutePath -eq '/iaas/api/projects/p1' -and $Sent.name -eq 'Eng' -and $Sent.operationTimeout -eq 3600 -and $Sent.sharedResources -eq $false
+        }
+    }
+
+    It 'Set-VCFAProject -JSON takes the project id from the JSON' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/iaas/api/projects/p9' } { [pscustomobject]@{ id = 'p9'; name = 'Nine' } }
+
+        $null = Set-VCFAProject -JSON '{ "id": "p9", "description": "from json" }' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Uri.AbsolutePath -eq '/iaas/api/projects/p9' -and $Sent.description -eq 'from json' -and $Sent.name -eq 'Nine' -and $null -eq $Sent.PSObject.Properties['id']
+        }
+    }
+
+    It 'Remove-VCFAProject deletes by name' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/iaas/api/projects' } {
+            [pscustomobject]@{ content = @([pscustomobject]@{ id = 'p1'; name = 'Eng' }); totalElements = 1 }
+        }
+
+        Remove-VCFAProject -Name 'Eng' -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter { $Method -eq 'DELETE' -and $Uri.AbsolutePath -eq '/iaas/api/projects/p1' }
+    }
+
+    It 'Get-VCFAProjectZoneAssignment returns typed assignments' {
+        $Zones = $Script:Project | Get-VCFAProjectZoneAssignment
+
+        $Zones[0] | Should -BeOfType 'VCFAProjectZoneAssignment'
+        $Zones[0].AllocatedInstancesCount | Should -Be 4
+        "$($Zones[0])" | Should -Be 'z1'
+    }
+
+    It 'Add-VCFAProjectZoneAssignment keeps the other zones and replaces the one given' {
+        $null = $Script:Project | Add-VCFAProjectZoneAssignment -ZoneId 'z2' -Priority 5 -MaxNumberInstances 3 -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PUT') { return $false }
+            $Sent = ($Body | ConvertFrom-Json).zoneAssignmentSpecifications
+            $Z1 = $Sent | Where-Object zoneId -eq 'z1'
+            $Z2 = @($Sent | Where-Object zoneId -eq 'z2')
+            @($Sent).Count -eq 2 -and $Z1.maxNumberInstances -eq 10 -and $Z2.Count -eq 1 -and $Z2[0].priority -eq 5 -and $Z2[0].maxNumberInstances -eq 3
+        }
+    }
+
+    It 'Remove-VCFAProjectZoneAssignment keeps the other zones, and fails for a zone that is not assigned' {
+        $null = $Script:Project | Remove-VCFAProjectZoneAssignment -ZoneId 'z1' -Force
+        $Script:Project | Remove-VCFAProjectZoneAssignment -ZoneId 'z9' -Force -ErrorVariable Problems -ErrorAction SilentlyContinue
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'PUT' -and ((($Body | ConvertFrom-Json).zoneAssignmentSpecifications.zoneId) -join ',') -eq 'z2'
+        }
+        "$($Problems[-1])" | Should -Match 'z9 is not assigned'
+    }
+
+    It 'Set-VCFAProjectResourceTag -AddTag merges with the current tags' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Method -eq 'GET' -and $Uri.AbsolutePath -eq '/iaas/api/projects/p1/resource-metadata' } {
+            [pscustomobject]@{ tags = @([pscustomobject]@{ key = 'team'; value = 'eng' }) }
+        }
+
+        $null = $Script:Project | Set-VCFAProjectResourceTag -AddTag @{ costcenter = '1234' } -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            $Method -eq 'PATCH' -and $Uri.AbsolutePath -eq '/iaas/api/projects/p1/resource-metadata' -and
+                ((($Body | ConvertFrom-Json).tags | ForEach-Object { "$($_.key)=$($_.value)" }) -join ',') -eq 'costcenter=1234,team=eng'
+        }
+    }
+
+    It 'Add-VCFAProjectPrincipal and Remove-VCFAProjectPrincipal change only the principals named' {
+        $null = $Script:Project | Add-VCFAProjectPrincipal -Email 'eng-admins' -Role Administrator -Type Group -Force
+        $null = $Script:Project | Remove-VCFAProjectPrincipal -Email 'leaver@corp' -Role Member -Force
+
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH' -or $Uri.AbsolutePath -ne '/project-service/api/projects/p1/principals') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Sent.modify[0].email -eq 'eng-admins' -and $Sent.modify[0].role -eq 'administrator' -and $Sent.modify[0].type -eq 'group' -and @($Sent.remove).Count -eq 0
+        }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -Times 1 -Exactly -ParameterFilter {
+            if ($Method -ne 'PATCH' -or $Uri.AbsolutePath -ne '/project-service/api/projects/p1/principals') { return $false }
+            $Sent = $Body | ConvertFrom-Json
+            $Sent.remove[0].email -eq 'leaver@corp' -and $Sent.remove[0].role -eq 'member' -and $Sent.remove[0].type -eq 'user'
+        }
+        Should -Invoke Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/project-service/api/projects/p1/principals' -and $Uri.Query -match 'apiVersion=2019-01-15' }
+    }
+
+    It 'GetDeploymentCount reads the deployment API count' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA -ParameterFilter { $Uri.AbsolutePath -eq '/deployment/api/projects/p1/deployment-count' } { [pscustomobject]@{ totalElements = 7 } }
+
+        $Script:Project.GetDeploymentCount() | Should -Be 7
+    }
+}
+
+# ================================================================================================
+Describe 'Approvals and block devices' {
+
+    BeforeEach {
+        Reset-TestConnections
+        $Script:Connection = Connect-TestServer
+        $Global:VCFATestBodies = [System.Collections.Generic.List[object]]::new()
+        Mock Invoke-RestMethod -ModuleName PowerVCFA {
+            $Global:VCFATestBodies.Add([pscustomobject]@{ Call = "$Method $($Uri.AbsolutePath)"; Body = $Body })
+            [pscustomobject]@{ id = 'bd1'; name = 'disk-1'; capacityInGB = 10 }
+        }
+    }
+
+    AfterAll { Remove-Variable -Name VCFATestBodies -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'approves an approval request with a comment' {
+        $Approval = New-TestObject 'VCFAApproval' @{ id = 'a1'; itemName = 'web-01' }
+        $Approval.Name | Should -Be 'web-01'
+        $Approval | Approve-VCFAApproval -Comment 'OK' -Force
+        $Sent = $Global:VCFATestBodies[0]
+        $Sent.Call | Should -Be 'Post /approval/api/approvals/action'
+        $Body = $Sent.Body | ConvertFrom-Json
+        $Body.itemId | Should -Be 'a1'
+        $Body.action | Should -Be 'APPROVE'
+        $Body.comment | Should -Be 'OK'
+        $Body.PSObject.Properties['fullApproval'] | Should -BeNullOrEmpty
+    }
+
+    It 'rejects an approval request by id' {
+        Deny-VCFAApproval -Id 'a2' -Comment 'No' -Force
+        $Body = $Global:VCFATestBodies[0].Body | ConvertFrom-Json
+        $Body.itemId | Should -Be 'a2'
+        $Body.action | Should -Be 'REJECT'
+    }
+
+    It 'gets the block device of a machine disk' {
+        $Machine = New-TestObject 'VCFAMachine' @{ id = 'm1'; name = 'vm-1' }
+        $Disk = [VCFAMachineDisk]::new([pscustomobject]@{ id = 'bd1'; name = 'disk-1' }, $Machine.Connection, $Machine)
+        $BlockDevice = $Disk.GetBlockDevice()
+        $BlockDevice | Should -BeOfType 'VCFABlockDevice'
+        $BlockDevice.CapacityInGB | Should -Be 10
+        $Global:VCFATestBodies[0].Call | Should -Be 'Get /iaas/api/block-devices/bd1'
+    }
+
+    It 'resizes a block device with the capacity as a query parameter' {
+        $BlockDevice = New-TestObject 'VCFABlockDevice' @{ id = 'bd1'; name = 'disk-1' }
+        Mock Invoke-RestMethod -ModuleName PowerVCFA { $Global:VCFATestBodies.Add($Uri.OriginalString); [pscustomobject]@{ id = 'r1'; status = 'INPROGRESS' } }
+        $Request = $BlockDevice | Resize-VCFABlockDevice -CapacityInGB 20 -Force
+        $Request | Should -BeOfType 'VCFAIaasRequest'
+        $Global:VCFATestBodies[0] | Should -BeLike '*/iaas/api/block-devices/bd1?*capacityInGB=20*'
     }
 }

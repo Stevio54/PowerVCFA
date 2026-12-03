@@ -1,4 +1,4 @@
-﻿# VCFA-API: GET /iaas/api/machines
+# VCFA-API: GET /iaas/api/machines
 # VCFA-API: GET /iaas/api/machines/{id}
 function Get-VCFAMachine {
 <#
@@ -9,7 +9,10 @@ function Get-VCFAMachine {
     Get machines from the iaas API as VCFAMachine objects. Every page of results is returned.
 
     Methods: PowerOn(), PowerOff(), Shutdown(), Reboot(), Reset(), Suspend(), Resize(cpu, memoryMB),
-    Resize(flavor), NewSnapshot(name), GetDeployment(), GetProject(), Refresh()
+    Resize(flavor), NewSnapshot(name), GetSnapshots(), RevertToSnapshot(id), RemoveSnapshot(id),
+    GetDisks(), AttachDisk(blockDeviceId), DetachDisk(id), GetNetworkInterfaces(), ChangeSecurityGroups(),
+    Update(description, tags, customProperties), Unregister(), Remove(), GetDeployment(),
+    GetDeploymentResource(), GetProject(), GetRequests(), Refresh()
 
     .PARAMETER Id
     The Id of the machine

@@ -1,87 +1,64 @@
+# VCFA-API: DELETE /iaas/api/projects/{id}
 function Remove-VCFAProject {
-    <#
-        .SYNOPSIS
-        Remove a Cloud Project
+<#
+    .SYNOPSIS
+    Delete VCF Automation projects
 
-        .DESCRIPTION
-        Remove a Cloud Project
+    .DESCRIPTION
+    A project that still has deployments cannot be deleted (the server answers 409); see the
+    project's GetDeploymentCount() method.
 
-        .PARAMETER Id
-        The Id of the Cloud Project
+    .PARAMETER Project
+    Projects from Get-VCFAProject. Accepts pipeline input.
 
-        .PARAMETER Name
-        The Name of the Cloud Project
+    .PARAMETER Id
+    The Id of the project
 
-        .INPUTS
-        System.String
+    .PARAMETER Name
+    The name of the project
 
-        .EXAMPLE
-        Remove-VCFAProject -Name Project1
+    .PARAMETER Force
+    Do not ask for confirmation
 
-        .EXAMPLE
-        Remove-VCFAProject -Id '4b3bd194-9b5f-40fd-9ed0-58d997237999'
+    .PARAMETER Server
+    The connection to use with -Id or -Name. Defaults to the default connection.
 
-        .EXAMPLE
-        Get-VCFAProject -Name Project1 | Remove-VCFAProject
+    .EXAMPLE
+    Remove-VCFAProject -Name Project1
 
-    #>
-    [CmdletBinding(SupportsShouldProcess,ConfirmImpact="High",DefaultParameterSetName="ById")]
+    .EXAMPLE
+    Remove-VCFAProject -Id '4b3bd194-9b5f-40fd-9ed0-58d997237999'
+
+    .EXAMPLE
+    Get-VCFAProject -Name Project1 | Remove-VCFAProject
+#>
+[CmdletBinding(DefaultParameterSetName="ByProject", SupportsShouldProcess, ConfirmImpact='High')]
 
     Param (
+        [Parameter(Mandatory=$true, ValueFromPipeline=$true, ParameterSetName="ByProject")]
+        [VCFAProject[]]$Project,
 
-    [parameter(Mandatory=$true, ValueFromPipelineByPropertyName, ParameterSetName="ById")]
-    [ValidateNotNullOrEmpty()]
-    [String[]]$Id,
+        [Parameter(Mandatory=$true, ParameterSetName="ById")]
+        [ValidateNotNullOrEmpty()]
+        [String[]]$Id,
 
-    [parameter(Mandatory=$true, ParameterSetName="ByName")]
-    [ValidateNotNullOrEmpty()]
-    [String[]]$Name
+        [Parameter(Mandatory=$true, ParameterSetName="ByName")]
+        [ValidateNotNullOrEmpty()]
+        [String[]]$Name,
 
+        [Parameter()]
+        [Switch]$Force,
+
+        [Parameter(ParameterSetName="ById")]
+        [Parameter(ParameterSetName="ByName")]
+        [Object]$Server
     )
 
-    begin {}
-
-    process {
-
-        try {
-
-            switch ($PSCmdlet.ParameterSetName) {
-
-                'ById' {
-
-                    foreach ($ProjectId in $Id) {
-
-                        if ($PSCmdlet.ShouldProcess($ProjectId)){
-
-                            $URI = "/iaas/api/projects/$($ProjectId)"
-
-                            Invoke-VCFARestMethod -Method DELETE -URI "$($URI)" -Verbose:$VerbosePreference | Out-Null
-                        }
-                    }
-
-                    break
-                }
-
-                'ByName' {
-
-                    foreach ($ProjectName in $Name) {
-
-                        if ($PSCmdlet.ShouldProcess($ProjectName)){
-
-                            $ProjectId = (Get-VCFAProject -Name $ProjectName).id
-                            $URI = "/iaas/api/projects/$($ProjectId)"
-
-                            Invoke-VCFARestMethod -Method DELETE -URI "$($URI)" -Verbose:$VerbosePreference | Out-Null
-                        }
-                    }
-
-                    break
-                }
-            }
-        }
-        catch [Exception]{
-
-            throw
+    Process {
+        foreach ($Target in (Resolve-VCFAProject -Project $Project -Id $Id -Name $Name -Server $Server)) {
+            if (-not ($Force.IsPresent -or $PSCmdlet.ShouldProcess($Target.ToString(), 'Delete project'))) { continue }
+            try { $Target.Delete() }
+            catch { $PSCmdlet.WriteError((ConvertTo-VCFAErrorRecord -ErrorRecord $_ -TargetObject $Target)) }
         }
     }
 }
