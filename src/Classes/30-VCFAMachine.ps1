@@ -144,6 +144,123 @@ class VCFAMachine : VCFAObject {
         return $this.Operation('snapshots', $null, $Body)
     }
 
+    # --- The machine's snapshots (iaas API)
+    [VCFAMachineSnapshot[]] GetSnapshots() { return [VCFAMachineSnapshot]::List($this) }
+
+    [VCFAMachineSnapshot] GetSnapshot([string]$SnapshotId) { return [VCFAMachineSnapshot]::Get($this, $SnapshotId) }
+
+    [VCFARequest] RevertToSnapshot([string]$SnapshotId) { return $this.RevertToSnapshot($SnapshotId, [VCFAMachineOperationRoute]::Auto) }
+
+    [VCFARequest] RevertToSnapshot([string]$SnapshotId, [VCFAMachineOperationRoute]$Route) {
+        if ($this.UseDeploymentAction($Route)) {
+            return $this.SnapshotAction(@('Snapshot.Revert', 'RevertSnapshot', 'Snapshot.RevertTo'), $SnapshotId)
+        }
+        return $this.Operation("revert/$SnapshotId", $null, $null)
+    }
+
+    [VCFARequest] RemoveSnapshot([string]$SnapshotId) { return $this.RemoveSnapshot($SnapshotId, [VCFAMachineOperationRoute]::Auto) }
+
+    [VCFARequest] RemoveSnapshot([string]$SnapshotId, [VCFAMachineOperationRoute]$Route) {
+        if ($this.UseDeploymentAction($Route)) {
+            return $this.SnapshotAction(@('Snapshot.Delete', 'DeleteSnapshot', 'Snapshot.Remove'), $SnapshotId)
+        }
+        return $this.IaasRequest('DELETE', "/snapshots/$SnapshotId", $null, $null)
+    }
+
+    # --- Day-2 snapshot actions take the snapshot as an input; some use its id, some its name
+    hidden [VCFADeploymentRequest] SnapshotAction([string[]]$Suffixes, [string]$SnapshotId) {
+        $Action = [VCFAMachine]::WithSchema($this.FindAction($Suffixes))
+        $InputName = [VCFAMachine]::InputName($Action, @('snapshotId', 'snapshot', 'id', 'snapshotName', 'name'), 'the snapshot')
+        $Value = $SnapshotId
+        if ($InputName -in @('snapshotName', 'name')) { $Value = $this.GetSnapshot($SnapshotId).Name }
+        return $Action.Invoke(@{ $InputName = $Value }, $null)
+    }
+
+    # ============================================================================ disks (iaas API)
+    # Attach and detach use the iaas API on every route. Day-2 disk actions create new disks and take
+    # provider-specific inputs; run those with GetDeploymentResource().InvokeAction(...).
+
+    [VCFAMachineDisk[]] GetDisks() { return [VCFAMachineDisk]::List($this) }
+
+    [VCFAMachineDisk] GetDisk([string]$DiskId) { return [VCFAMachineDisk]::Get($this, $DiskId) }
+
+    [VCFAIaasRequest] AttachDisk([string]$BlockDeviceId) { return $this.AttachDisk($BlockDeviceId, $null, $null) }
+
+    [VCFAIaasRequest] AttachDisk([string]$BlockDeviceId, [string]$Name, [string]$Description) {
+        $Body = @{ blockDeviceId = $BlockDeviceId }
+        if ($Name) { $Body.name = $Name }
+        if ($Description) { $Body.description = $Description }
+        return $this.IaasRequest('POST', '/disks', $null, $Body)
+    }
+
+    [VCFAIaasRequest] DetachDisk([string]$DiskId) {
+        return $this.IaasRequest('DELETE', "/disks/$DiskId", $null, $null)
+    }
+
+    # ============================================================================ network interfaces (iaas API)
+
+    # --- The API has no list endpoint; the machine's _links name its interfaces
+    [VCFAMachineNetworkInterface[]] GetNetworkInterfaces() {
+        $Links = $null
+        if ($null -ne $this.ExtensionData -and $null -ne $this.ExtensionData._links) {
+            $Entry = $this.ExtensionData._links.'network-interfaces'
+            if ($null -ne $Entry) { $Links = @(@($Entry.hrefs) + @($Entry.href) | Where-Object { $_ } | Select-Object -Unique) }
+        }
+        $Interfaces = [System.Collections.Generic.List[VCFAMachineNetworkInterface]]::new()
+        foreach ($Link in @($Links)) {
+            if ($Link) { $Interfaces.Add($this.GetNetworkInterface([VCFAObject]::IdFromLink($Link))) }
+        }
+        return @($Interfaces | Sort-Object -Property DeviceIndex)
+    }
+
+    [VCFAMachineNetworkInterface] GetNetworkInterface([string]$NetworkInterfaceId) {
+        return [VCFAMachineNetworkInterface]::Get($this, $NetworkInterfaceId)
+    }
+
+    # --- Replace the security groups of the interface at $DeviceIndex (vSphere machines)
+    [VCFAIaasRequest] ChangeSecurityGroups([int]$DeviceIndex, [string[]]$SecurityGroupIds) {
+        $Body = @{
+            id = $this.Id
+            networkInterfaceSpecifications = @(@{ deviceIndex = $DeviceIndex; securityGroupIds = @($SecurityGroupIds) })
+        }
+        return $this.Operation('change-security-groups', $null, $Body)
+    }
+
+    # ============================================================================ changes (iaas API)
+
+    # --- Change the description, tags or custom properties. $null leaves a field unchanged.
+    # --- $Tags replaces the machine's tags: include existing tags to keep them.
+    [VCFAMachine] Update([object]$Description, [hashtable]$Tags, [hashtable]$CustomProperties) {
+        $Body = @{}
+        if ($null -ne $Description) { $Body.description = $Description }
+        if ($null -ne $Tags) { $Body.tags = [VCFAObject]::HashtableToTags($Tags) }
+        if ($null -ne $CustomProperties) { $Body.customProperties = $CustomProperties }
+        if ($Body.Count -eq 0) { return $this }
+        $this.Load($this.Connection.Request('PATCH', $this.SelfPath(), $null, $Body))
+        return $this
+    }
+
+    # --- Remove a vSphere machine from VCF Automation management. The VM is not deleted.
+    [VCFAIaasRequest] Unregister() {
+        return $this.Operation('unregister', $null, $null)
+    }
+
+    [VCFARequest] Remove() { return $this.Remove($false, [VCFAMachineOperationRoute]::Auto) }
+
+    [VCFARequest] Remove([bool]$ForceDelete) { return $this.Remove($ForceDelete, [VCFAMachineOperationRoute]::Auto) }
+
+    # --- Deployed machine: deletes its deployment resource (a Delete day-2 action, so policies apply).
+    # --- Otherwise: DELETE /iaas/api/machines/{id}. $ForceDelete applies to the iaas API only.
+    [VCFARequest] Remove([bool]$ForceDelete, [VCFAMachineOperationRoute]$Route) {
+        if ($this.UseDeploymentAction($Route)) {
+            if ($ForceDelete) { Write-Warning -Message "ForceDelete applies only to the IaasApi route; deleting $this through its deployment" }
+            return $this.RequireDeploymentResource().Delete()
+        }
+        $Query = @{}
+        if ($ForceDelete) { $Query.forceDelete = $true }
+        return $this.IaasRequest('DELETE', '', $Query, $null)
+    }
+
     # ============================================================================ routing
 
     hidden [bool] UseDeploymentAction([VCFAMachineOperationRoute]$Route) {
@@ -168,19 +285,30 @@ class VCFAMachine : VCFAObject {
 
     # --- iaas API: POST /iaas/api/machines/{id}/operations/{operation}. Bypasses day-2 policies.
     hidden [VCFAIaasRequest] Operation([string]$Operation, [hashtable]$Query, [object]$Body) {
-        $Response = $this.Connection.Request('POST', "/iaas/api/machines/$($this.Id)/operations/$Operation", $Query, $Body)
+        return $this.IaasRequest('POST', "/operations/$Operation", $Query, $Body)
+    }
+
+    # --- Any iaas call under /iaas/api/machines/{id} that returns a request tracker
+    hidden [VCFAIaasRequest] IaasRequest([string]$Method, [string]$SubPath, [hashtable]$Query, [object]$Body) {
+        $Response = $this.Connection.Request($Method, "/iaas/api/machines/$($this.Id)$SubPath", $Query, $Body)
         return [VCFAIaasRequest]::new($Response, $this.Connection)
+    }
+
+    # --- The machine's deployment resource, or an error that says how to proceed without it
+    hidden [VCFADeploymentResource] RequireDeploymentResource() {
+        $Resource = $this.GetDeploymentResource()
+        if ($null -eq $Resource) {
+            throw ("Could not find the resource for machine $this in deployment $($this.DeploymentId), so the day-2 action could not be run. " +
+                   "Use the IaasApi route to call the iaas API directly; day-2 policies and approvals will not apply")
+        }
+        return $Resource
     }
 
     # --- The day-2 action on this machine's deployment resource whose id ends in one of $Suffixes,
     # --- e.g. Cloud.vSphere.Machine.PowerOff. An action the user may not run is not listed by the
     # --- server, so "not found" also covers "not entitled by policy".
     hidden [VCFADeploymentAction] FindAction([string[]]$Suffixes) {
-        $Resource = $this.GetDeploymentResource()
-        if ($null -eq $Resource) {
-            throw ("Could not find the resource for machine $this in deployment $($this.DeploymentId), so the day-2 action could not be run. " +
-                   "Use the IaasApi route to call the iaas API directly; day-2 policies and approvals will not apply")
-        }
+        $Resource = $this.RequireDeploymentResource()
         $Actions = $Resource.GetActions()
         foreach ($Suffix in $Suffixes) {
             $Exact = @($Actions | Where-Object { $_.Id -eq "$($Resource.Type).$Suffix" })
@@ -226,6 +354,13 @@ class VCFAMachine : VCFAObject {
     [VCFAProject] GetProject() {
         if (-not $this.ProjectId) { return $null }
         return [VCFAProject]::Get($this.Connection, $this.ProjectId)
+    }
+
+    # --- Deployment requests (create, day-2 actions) that targeted this machine's resource
+    [VCFADeploymentRequest[]] GetRequests() {
+        $Resource = $this.GetDeploymentResource()
+        if ($null -eq $Resource) { return @() }
+        return $Resource.GetRequests()
     }
 
     # --- This machine's resource in its deployment ($null when not found or not in a deployment)
@@ -274,5 +409,13 @@ class VCFAMachine : VCFAObject {
         $Query = @{}
         if ($Filter) { $Query['$filter'] = $Filter }
         return @($Connection.GetItems('/iaas/api/machines', $Query) | ForEach-Object { [VCFAMachine]::new($_, $Connection) })
+    }
+
+    # --- Provision a machine through the iaas API (no template, catalog or day-2 policies).
+    # --- $Specification: the iaas MachineSpecification, e.g.
+    # ---   @{ name = 'web01'; projectId = '<id>'; flavor = 'small'; image = 'ubuntu'; tags = @(@{ key = 'env'; value = 'dev' }) }
+    # --- The request's GetMachines() returns the new machine once it has finished.
+    static [VCFAIaasRequest] Create([VCFAConnection]$Connection, [hashtable]$Specification) {
+        return [VCFAIaasRequest]::new($Connection.Request('POST', '/iaas/api/machines', $null, $Specification), $Connection)
     }
 }

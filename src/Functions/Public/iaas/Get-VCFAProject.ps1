@@ -1,4 +1,4 @@
-﻿# VCFA-API: GET /iaas/api/projects
+# VCFA-API: GET /iaas/api/projects
 # VCFA-API: GET /iaas/api/projects/{id}
 function Get-VCFAProject {
 <#
@@ -7,7 +7,10 @@ function Get-VCFAProject {
 
     .DESCRIPTION
     Get projects as VCFAProject objects.
-    Methods: GetDeployments(), GetMachines(), Refresh()
+    Methods: GetDeployments(), GetMachines(), GetDeploymentCount(), Update(changes), Delete(),
+    GetZoneAssignments(), SetZoneAssignments(), AddZoneAssignment(), RemoveZoneAssignment(zoneId),
+    GetResourceTags(), SetResourceTags(tags), AddPrincipal(email, role), RemovePrincipal(email, role),
+    SyncPrincipals(), Refresh()
 
     .PARAMETER Id
     The Id of the project

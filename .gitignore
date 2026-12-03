@@ -4,3 +4,6 @@ tests/*.json
 Release/
 .DS_Store
 .vscode
+
+# Python (tools/codegen)
+__pycache__/

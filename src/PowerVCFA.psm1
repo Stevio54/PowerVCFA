@@ -13,19 +13,29 @@
 # ---    classes in different files can refer to each other (a separate parse per file cannot).
 $ClassFiles = Get-ChildItem -Path (Join-Path $PSScriptRoot 'Classes') -Filter '*.ps1' | Sort-Object -Property Name
 $ClassSource = ($ClassFiles | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+# ---    PowerShell caches the classes compiled from a script by its text, and cached classes stay bound to
+# ---    the module instance that first loaded them. A unique line makes Import-Module -Force compile them
+# ---    again for the new instance.
+$ClassSource += "`n# Loaded $([guid]::NewGuid())"
 . ([scriptblock]::Create($ClassSource))
 
-# --- 2. Functions
-foreach ($File in Get-ChildItem -Path (Join-Path $PSScriptRoot 'Functions\Private') -Filter '*.ps1' -Recurse) {
-    . $File.FullName
+# --- 2. Functions. Read and run as one script too: dot-sourcing several hundred files one at a time
+# ---    is slow. Set $env:POWERVCFA_DEBUG_LOAD = 1 to dot-source them one by one instead, so errors and
+# ---    breakpoints point at the right file and line.
+$PrivateFiles = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'Functions\Private') -Filter '*.ps1' -Recurse)
+$PublicFiles = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'Functions\Public') -Filter '*.ps1' -Recurse)
+if ($env:POWERVCFA_DEBUG_LOAD) {
+    foreach ($File in $PrivateFiles + $PublicFiles) { . $File.FullName }
 }
-$PublicFunctions = foreach ($File in Get-ChildItem -Path (Join-Path $PSScriptRoot 'Functions\Public') -Filter '*.ps1' -Recurse) {
-    . $File.FullName
-    $File.BaseName
+else {
+    # --- The unique line again: the functions' parameter types must resolve to this load's classes
+    $FunctionSource = (($PrivateFiles + $PublicFiles) | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+    . ([scriptblock]::Create($FunctionSource + "`n# Loaded $([guid]::NewGuid())"))
 }
+$PublicFunctions = $PublicFiles.BaseName
 
 # --- 3. Session state: every open connection, and the default one (the most recent)
-$Script:VCFAConnections = [System.Collections.Generic.List[VCFAConnection]]::new()
+$Script:VCFAConnections = [System.Collections.Generic.List[object]]::new()  # --- object: the classes are compiled after this script
 $Script:VCFADefaultConnection = $null
 
 # --- 4. Make the classes usable by name ([VCFAMachine]) after Import-Module, without 'using module'

@@ -77,8 +77,31 @@ class VCFAObject {
         return $Table
     }
 
+    # --- @{ key = value } -> iaas tags [{ key, value }]
+    static [object[]] HashtableToTags([System.Collections.IDictionary]$Tags) {
+        if ($null -eq $Tags) { return @() }
+        return @($Tags.Keys | Sort-Object | ForEach-Object { @{ key = "$_"; value = "$($Tags[$_])" } })
+    }
+
     static [string] EscapeOData([string]$Value) {
         return $Value.Replace("'", "''")
+    }
+
+    # --- True when an error (or exception) came from an API response with this HTTP status. Looks
+    # --- through the MethodInvocationException PowerShell wraps around exceptions from methods.
+    static [bool] IsHttpStatus([object]$ErrorOrException, [int]$StatusCode) {
+        $Exception = if ($ErrorOrException -is [System.Management.Automation.ErrorRecord]) { $ErrorOrException.Exception } else { $ErrorOrException }
+        while ($null -ne $Exception) {
+            if ($Exception -is [VCFAApiException]) { return $Exception.StatusCode -eq $StatusCode }
+            $Exception = $Exception.InnerException
+        }
+        return $false
+    }
+
+    # --- The last segment of an API link, e.g. /iaas/api/machines/<id> -> <id>
+    static [string] IdFromLink([string]$Link) {
+        if (-not $Link) { return $null }
+        return $Link.TrimEnd('/').Split('/')[-1]
     }
 }
 
@@ -152,6 +175,19 @@ class VCFAIaasRequest : VCFARequest {
         return [VCFAIaasRequest]::new($Connection.Get("/iaas/api/request-tracker/$Id"), $Connection)
     }
 
+    # --- The machines this request created or changed (resources are links to /iaas/api/machines/<id>)
+    [VCFAMachine[]] GetMachines() {
+        $Connection = $this.Connection
+        return @($this.Resources | Where-Object { $_ -like '*/iaas/api/machines/*' } | ForEach-Object {
+            [VCFAMachine]::Get($Connection, [VCFAObject]::IdFromLink($_))
+        })
+    }
+
+    # --- Delete the request tracker record. Does not stop or undo the operation.
+    [void] Remove() {
+        $this.Connection.Request('DELETE', "/iaas/api/request-tracker/$($this.Id)", $null, $null) | Out-Null
+    }
+
     static [VCFAIaasRequest[]] List([VCFAConnection]$Connection) {
         return @($Connection.GetItems('/iaas/api/request-tracker', $null) | ForEach-Object { [VCFAIaasRequest]::new($_, $Connection) })
     }
@@ -218,6 +254,22 @@ class VCFADeploymentRequest : VCFARequest {
     [VCFADeployment] GetDeployment() {
         if (-not $this.DeploymentId) { return $null }
         return [VCFADeployment]::Get($this.Connection, $this.DeploymentId)
+    }
+
+    # --- The request's events (the steps shown on the deployment's History tab)
+    [VCFARequestEvent[]] GetEvents() {
+        $Connection = $this.Connection
+        $RequestId = $this.Id
+        return @($Connection.GetItems("/deployment/api/requests/$RequestId/events", $null) | ForEach-Object { [VCFARequestEvent]::new($_, $Connection, $RequestId) })
+    }
+
+    # --- The log lines of every event that has logs, oldest first
+    [VCFARequestLogEntry[]] GetLogs() {
+        $Lines = [System.Collections.Generic.List[VCFARequestLogEntry]]::new()
+        foreach ($RequestEvent in $this.GetEvents()) {
+            if ($RequestEvent.HasLogs) { foreach ($Line in $RequestEvent.GetLogs()) { $Lines.Add($Line) } }
+        }
+        return $Lines.ToArray()
     }
 
     static [VCFADeploymentRequest] Get([VCFAConnection]$Connection, [string]$Id) {
