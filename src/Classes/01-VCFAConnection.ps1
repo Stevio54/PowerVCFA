@@ -320,7 +320,11 @@ class VCFAConnection {
     # --- -Parallel, with plain hashtables only: class methods cannot run in other runspaces). A request
     # --- that fails in parallel is sent again on its own through Send(), which renews the token on a
     # --- 401 and turns errors into VCFAApiException.
-    [object[]] SendMany([string[]]$PathsAndQueries) {
+    [object[]] SendMany([string[]]$PathsAndQueries) { return $this.SendMany($PathsAndQueries, $false) }
+
+    # --- $ReturnErrors: a request that fails returns its exception (a VCFAApiException) in its place
+    # --- instead of stopping the others
+    [object[]] SendMany([string[]]$PathsAndQueries, [bool]$ReturnErrors) {
         $Count = @($PathsAndQueries).Count
         $Results = [object[]]::new($Count)
         $Done = [bool[]]::new($Count)
@@ -347,7 +351,14 @@ class VCFAConnection {
             }
         }
         for ($Index = 0; $Index -lt $Count; $Index++) {
-            if (-not $Done[$Index]) { $Results[$Index] = $this.Send('GET', $PathsAndQueries[$Index], $null) }
+            if ($Done[$Index]) { continue }
+            try { $Results[$Index] = $this.Send('GET', $PathsAndQueries[$Index], $null) }
+            catch {
+                if (-not $ReturnErrors) { throw }
+                $Failure = $_.Exception
+                while ($Failure -isnot [VCFAApiException] -and $null -ne $Failure.InnerException) { $Failure = $Failure.InnerException }
+                $Results[$Index] = $Failure
+            }
         }
         return $Results
     }

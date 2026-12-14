@@ -460,10 +460,13 @@ class VCFAMachine : VCFAObject {
     # --- Load OwnedBy, OwnerType, Origin and the OS from the machine's deployment now
     [void] LoadDeploymentDetails() { [VCFAMachine]::LoadDeploymentDetails([VCFAMachine[]]@($this)) }
 
-    # --- The same for many machines at once: one call per 25 deployments not in the cache
-    # --- (deployments with their resources). Get-VCFAMachine -IncludeDeploymentDetails uses this.
+    # --- The same for many machines at once: one request per deployment not in the cache
+    # --- (GET /deployment/api/deployments/{id}?expandResources=true), several at a time (see
+    # --- VCFAConnection.SendMany). Get-VCFAMachine -IncludeDeploymentDetails uses this.
+    # --- Not GET /deployment/api/deployments?ids=...: some servers ignore ids and return every deployment.
     static [void] LoadDeploymentDetails([VCFAMachine[]]$Machines) {
         $Deployed = @($Machines | Where-Object { $null -ne $_ -and $_.DeploymentId })
+        $Failures = [System.Collections.Generic.List[System.Exception]]::new()
         foreach ($Group in @($Deployed | Group-Object -Property Server)) {
             $Connection = $Group.Group[0].Connection
             $Found = @{}
@@ -472,38 +475,33 @@ class VCFAMachine : VCFAObject {
                 $Cached = [VCFAMachine]::FromCache($Connection, $GroupDeploymentId)
                 if ($null -ne $Cached) { $Found[$GroupDeploymentId] = $Cached } else { $Missing.Add($GroupDeploymentId) }
             }
-            # --- One request per 25 deployments, sent together (see VCFAConnection.SendMany)
-            $Queries = [System.Collections.Generic.List[hashtable]]::new()
-            for ($Start = 0; $Start -lt $Missing.Count; $Start += 25) {
-                $Batch = @($Missing.GetRange($Start, [Math]::Min(25, $Missing.Count - $Start)))
-                $Queries.Add(@{ ids = ($Batch -join ','); expandResources = 'true'; size = 25 })
-            }
-            $Responses = $Connection.SendMany([string[]]@($Queries | ForEach-Object { $Connection.BuildUri('/deployment/api/deployments', $_) }))
-            $DeploymentItems = [System.Collections.Generic.List[object]]::new()
-            for ($Index = 0; $Index -lt $Queries.Count; $Index++) {
-                $Response = $Responses[$Index]
-                if ([VCFAConnection]::IsPage($Response) -and $Response.PSObject.Properties['last'] -and -not $Response.last) {
-                    # --- More than one page after all: read this batch page by page
-                    foreach ($Item in $Connection.GetItems('/deployment/api/deployments', $Queries[$Index])) { $DeploymentItems.Add($Item) }
+            $Uris = [string[]]@($Missing | ForEach-Object {
+                $Connection.BuildUri("/deployment/api/deployments/$([Uri]::EscapeDataString($_))", @{ expandResources = 'true' })
+            })
+            $Responses = [object[]]@()
+            if ($Uris.Count) { $Responses = $Connection.SendMany($Uris, $true) }
+            for ($Index = 0; $Index -lt $Missing.Count; $Index++) {
+                $RequestedId = $Missing[$Index]
+                $DeploymentData = $Responses[$Index]
+                if ($DeploymentData -is [System.Exception]) {
+                    # --- A deleted deployment, or one this user cannot see: those machines get no details
+                    $Forbidden = [VCFAObject]::IsHttpStatus($DeploymentData, 404) -or [VCFAObject]::IsHttpStatus($DeploymentData, 403)
+                    if (-not $Forbidden) { $Failures.Add($DeploymentData) }
+                    continue
                 }
-                elseif ([VCFAConnection]::IsPage($Response)) { foreach ($Item in @($Response.content)) { $DeploymentItems.Add($Item) } }
-                elseif ($null -ne $Response) { foreach ($Item in @($Response)) { $DeploymentItems.Add($Item) } }
-            }
-            foreach ($DeploymentData in $DeploymentItems) {
-                if ($null -eq $DeploymentData -or -not $DeploymentData.id) { continue }
-                $BatchDeploymentId = "$($DeploymentData.id)"
+                if ($null -eq $DeploymentData -or "$($DeploymentData.id)" -ne $RequestedId) { continue }
                 $ResourceData = @(@($DeploymentData.resources) | Where-Object { $null -ne $_ })
                 if ($ResourceData.Count -eq 0) {
-                    # --- A server that ignores expandResources: read this deployment's resources once
-                    $ResourceData = @($Connection.GetItems("/deployment/api/deployments/$BatchDeploymentId/resources", $null))
+                    # --- A server that ignores expandResources: read this deployment's resources
+                    $ResourceData = @($Connection.GetItems("/deployment/api/deployments/$([Uri]::EscapeDataString($RequestedId))/resources", $null))
                 }
                 $Entry = @{
                     At        = [datetime]::UtcNow
                     Data      = $DeploymentData
-                    Resources = [VCFADeploymentResource[]]@($ResourceData | ForEach-Object { [VCFADeploymentResource]::new($_, $Connection, $BatchDeploymentId) })
+                    Resources = [VCFADeploymentResource[]]@($ResourceData | ForEach-Object { [VCFADeploymentResource]::new($_, $Connection, $RequestedId) })
                 }
-                [VCFAMachine]::DeploymentCache[[VCFAMachine]::CacheKey($Connection, $BatchDeploymentId)] = $Entry
-                $Found[$BatchDeploymentId] = $Entry
+                [VCFAMachine]::DeploymentCache[[VCFAMachine]::CacheKey($Connection, $RequestedId)] = $Entry
+                $Found[$RequestedId] = $Entry
             }
             foreach ($Machine in $Group.Group) {
                 $Entry = $Found[$Machine.DeploymentId]
@@ -511,6 +509,8 @@ class VCFAMachine : VCFAObject {
                 else { $Machine.DeploymentDetailsLoaded = $true }   # --- deployment not found or not visible
             }
         }
+        # --- The machines that could be read keep their details; report the first other failure
+        if ($Failures.Count) { throw $Failures[0] }
     }
 
     static [string] CacheKey([VCFAConnection]$Connection, [string]$DeploymentId) { return "$($Connection.Server)|$DeploymentId" }

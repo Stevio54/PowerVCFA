@@ -1162,7 +1162,11 @@ Describe 'Machine owner, origin, operating system and resource' {
                 return [pscustomobject]@{ id = 'm1'; name = 'web01'; deploymentId = 'd1'; owner = 'provisioner@corp' }
             }
             if ($Path -eq '/deployment/api/deployments') {
-                return [pscustomobject]@{ last = $true; content = @([pscustomobject]@{
+                # --- Like a server that ignores ?ids=: every deployment, page after page. Must not be used.
+                return [pscustomobject]@{ last = $false; totalPages = 50; size = 25; content = @([pscustomobject]@{ id = 'other' }) }
+            }
+            if ($Path -eq '/deployment/api/deployments/d1') {
+                return [pscustomobject]@{
                     id = 'd1'; name = 'app'; ownedBy = 'alice@corp'; ownerType = 'USER'
                     resources = @(
                         [pscustomobject]@{ id = 'r0'; name = 'net'; type = 'Cloud.vSphere.Network'; origin = 'DEPLOYED'; properties = [pscustomobject]@{} },
@@ -1171,7 +1175,7 @@ Describe 'Machine owner, origin, operating system and resource' {
                         [pscustomobject]@{ id = 'r3'; name = 'web02'; type = 'Cloud.vSphere.Machine'; origin = 'DEPLOYED'
                                            properties = [pscustomobject]@{ resourceId = 'm3'; osType = 'LINUX' } }
                     )
-                }) }
+                }
             }
             throw "unexpected call $Path"
         }
@@ -1196,8 +1200,7 @@ Describe 'Machine owner, origin, operating system and resource' {
         $Web.OperatingSystem | Should -Be 'Microsoft Windows Server 2022 (64-bit)'
         $Calls = @(Get-DeploymentCall)
         $Calls.Count | Should -Be 1
-        $Calls[0] | Should -BeLike '*ids=d1*'
-        $Calls[0] | Should -BeLike '*expandResources=true*'
+        $Calls[0] | Should -BeLike '*/deployment/api/deployments/d1?expandResources=true'
     }
 
     It 'shares one deployment read between machines of the same deployment' {
@@ -1240,7 +1243,7 @@ Describe 'Machine owner, origin, operating system and resource' {
             $Global:VCFATestUris.Add($Uri.OriginalString)
             switch ($Uri.AbsolutePath) {
                 '/iaas/api/machines/m1' { return [pscustomobject]@{ id = 'm1'; name = 'web01'; deploymentId = 'd1' } }
-                '/deployment/api/deployments' { return [pscustomobject]@{ last = $true; content = @([pscustomobject]@{ id = 'd1'; ownedBy = 'bob@corp' }) } }
+                '/deployment/api/deployments/d1' { return [pscustomobject]@{ id = 'd1'; ownedBy = 'bob@corp' } }
                 '/deployment/api/deployments/d1/resources' {
                     return [pscustomobject]@{ last = $true; content = @([pscustomobject]@{ id = 'r1'; type = 'Cloud.vSphere.Machine'; origin = 'DEPLOYED'; properties = [pscustomobject]@{ resourceId = 'm1' } }) }
                 }
@@ -1270,6 +1273,37 @@ Describe 'Machine owner, origin, operating system and resource' {
         $Web.OwnedBy 3>$null | Should -Be 'provisioner@corp'
         $Web.Origin | Should -BeNullOrEmpty
         @(Get-DeploymentCall).Count | Should -Be 1
+    }
+
+    It 'never lists all deployments, even with -IncludeDeploymentDetails' {
+        $null = Get-VCFAMachine -IncludeDeploymentDetails
+        @(Get-DeploymentCall | Where-Object { $_ -match '/deployment/api/deployments\?' }).Count | Should -Be 0
+    }
+
+    It 'reads each deployment once and skips one that is gone' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA {
+            $Global:VCFATestUris.Add($Uri.OriginalString)
+            switch ($Uri.AbsolutePath) {
+                '/iaas/api/machines' {
+                    return [pscustomobject]@{ totalElements = 3; content = @(
+                        [pscustomobject]@{ id = 'm1'; name = 'a1'; deploymentId = 'd1' },
+                        [pscustomobject]@{ id = 'm2'; name = 'a2'; deploymentId = 'd1' },
+                        [pscustomobject]@{ id = 'm9'; name = 'gone'; deploymentId = 'd9'; owner = 'iaas@corp' }) }
+                }
+                '/deployment/api/deployments/d1' {
+                    return [pscustomobject]@{ id = 'd1'; ownedBy = 'alice@corp'; resources = @(
+                        [pscustomobject]@{ id = 'r1'; type = 'Cloud.vSphere.Machine'; origin = 'DEPLOYED'; properties = [pscustomobject]@{ resourceId = 'm1' } },
+                        [pscustomobject]@{ id = 'r2'; type = 'Cloud.vSphere.Machine'; origin = 'ONBOARDED'; properties = [pscustomobject]@{ resourceId = 'm2' } }) }
+                }
+                '/deployment/api/deployments/d9' { throw New-HttpError -StatusCode 404 -Body '{"message":"Not found"}' }
+            }
+            throw "unexpected call $($Uri.AbsolutePath)"
+        }
+        $Machines = Get-VCFAMachine -IncludeDeploymentDetails -WarningVariable Warnings
+        $Warnings | Should -BeNullOrEmpty
+        ($Machines | Where-Object Name -eq 'a2').Origin | Should -Be 'ONBOARDED'
+        ($Machines | Where-Object Name -eq 'gone').OwnedBy | Should -Be 'iaas@corp'
+        @(Get-DeploymentCall).Count | Should -Be 2
     }
 }
 
