@@ -63,11 +63,18 @@ function Get-VCFAFabricNetwork {
             return
         }
         $vcfaQuery = ConvertTo-VCFAParameterHashtable -BoundParameters $PSBoundParameters -Map @{ Filter = '$filter' }
-        if ($Name -and -not $Filter -and -not ($Name | Where-Object { [WildcardPattern]::ContainsWildcardCharacters($_) })) {
-            $vcfaQuery['$filter'] = ($Name | ForEach-Object { "name eq '$([VCFAObject]::EscapeOData($_))'" }) -join ' or '
+        if ($Name -and -not $Filter) {
+            $vcfaQuery['$filter'] = ConvertTo-VCFANameFilter -Name $Name -Field 'name' -Wildcard:$vcfaConnection.UseServerNameFilter
         }
         try {
-            [VCFAFabricNetwork]::Query($vcfaConnection, $vcfaQuery) | Where-Object { Test-VCFANameMatch -Value $_.Name -Pattern $Name }
+            $vcfaItems = try { [VCFAFabricNetwork]::Query($vcfaConnection, $vcfaQuery) }
+            catch {
+                if ($Filter -or -not (Test-VCFAFilterRejected -ErrorRecord $_ -Filter $vcfaQuery['$filter'])) { throw }
+                $vcfaConnection.UseServerNameFilter = $false
+                $vcfaQuery['$filter'] = ConvertTo-VCFANameFilter -Name $Name -Field 'name'
+                [VCFAFabricNetwork]::Query($vcfaConnection, $vcfaQuery)
+            }
+            $vcfaItems | Where-Object { Test-VCFANameMatch -Value $_.Name -Pattern $Name }
         }
         catch { $PSCmdlet.WriteError((ConvertTo-VCFAErrorRecord -ErrorRecord $_)) }
     }

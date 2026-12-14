@@ -19,6 +19,14 @@ class VCFAConnection {
     [bool]$SkipCertificateCheck
     [string]$SslProtocol
 
+    # --- Items asked for per page of a list (0: the server's default, often 20). Servers may cap it.
+    [int]$PageSize
+    # --- Requests sent at the same time when a list has several pages, or for batches (1: one by one)
+    [int]$MaxParallelRequests
+    # --- Turn -Name wildcards into server-side filters. Set to $false automatically when the server
+    # --- rejects such a filter, and then names are matched on the client only.
+    [bool]$UseServerNameFilter
+
     hidden [string]$AccessToken
     hidden [securestring]$RefreshToken
 
@@ -32,6 +40,27 @@ class VCFAConnection {
         '/project-service/api/' = '2019-01-15'
     }
 
+    # --- Defaults for new connections (Connect-VCFAServer -PageSize / -MaxParallelRequests override them)
+    static [int]$DefaultPageSize = 200
+    static [int]$DefaultMaxParallelRequests = 4
+
+    # --- The query parameter that sets the page size, per service. Services not listed get no page
+    # --- size (their paging parameters differ or are not documented).
+    static [hashtable]$PageSizeParameters = @{
+        '/iaas/api/'            = '$top'
+        '/deployment/api/'      = 'size'
+        '/catalog/api/'         = 'size'
+        '/blueprint/api/'       = 'size'
+        '/abx/api/'             = 'size'
+        '/approval/api/'        = 'size'
+        '/policy/api/'          = 'size'
+        '/price/api/'           = 'size'
+        '/content/api/'         = 'size'
+        '/cmx/api/'             = 'size'
+        '/form-service/api/'    = 'size'
+        '/project-service/api/' = 'size'
+    }
+
     # --- Seconds before expiry at which the access token is renewed
     static [int]$RefreshMarginSeconds = 60
 
@@ -41,6 +70,18 @@ class VCFAConnection {
         $this.Server = $Url
         $this.SkipCertificateCheck = $SkipCertificateCheck
         $this.SslProtocol = $SslProtocol
+        $this.PageSize = [VCFAConnection]::DefaultPageSize
+        $this.MaxParallelRequests = [VCFAConnection]::DefaultMaxParallelRequests
+        $this.UseServerNameFilter = $true
+    }
+
+    # --- The page-size parameter for a path, or $null
+    [string] PageSizeParameter([string]$Path) {
+        $BasePath = ($Path -split '\?', 2)[0]
+        foreach ($Prefix in [VCFAConnection]::PageSizeParameters.Keys) {
+            if ("$BasePath/".StartsWith($Prefix)) { return [VCFAConnection]::PageSizeParameters[$Prefix] }
+        }
+        return $null
     }
 
     [string] ToString() { return $this.Server }
@@ -225,36 +266,92 @@ class VCFAConnection {
 
         $BaseUri = $this.BuildUri($Path, $Query, $PinApiVersion)
         $Explicit = $BaseUri -match '[?&](page|\$top|\$skip)='
+        $Separator = if ($BaseUri.Contains('?')) { '&' } else { '?' }
         $Pages = [System.Collections.Generic.List[object]]::new()
-        $Next = $BaseUri
-        $Fetched = 0
-        $PageNumber = 0
 
-        while ($true) {
-            $Response = $this.Send('GET', $Next, $null)
-            $Pages.Add($Response)
-
-            if ($Explicit -or -not [VCFAConnection]::IsPage($Response)) { break }
-
-            $Count = @($Response.content).Count
-            $Fetched += $Count
-            $PageNumber++
-            $Names = $Response.PSObject.Properties.Name
-
-            if ($Names -contains 'last') {
-                if ($Response.last -or $Count -eq 0) { break }
-                $Next = "$BaseUri$(if ($BaseUri.Contains('?')) { '&' } else { '?' })page=$PageNumber"
-                if ($Response.size) { $Next += "&size=$($Response.size)" }
-            }
-            else {
-                if ($Count -eq 0 -or $Fetched -ge [int64]$Response.totalElements) { break }
-                $Next = "$BaseUri$(if ($BaseUri.Contains('?')) { '&' } else { '?' })`$skip=$Fetched&`$top=$Count"
-            }
+        # --- First page, as large as the connection's PageSize (unless the caller chose a page or size)
+        $FirstUri = $BaseUri
+        $SizeParameter = $this.PageSizeParameter($Path)
+        if (-not $Explicit -and $this.PageSize -gt 0 -and $SizeParameter -and $BaseUri -notmatch '[?&]size=') {
+            $FirstUri = "$BaseUri$Separator$SizeParameter=$($this.PageSize)"
         }
+        $Response = $this.Send('GET', $FirstUri, $null)
+        $Pages.Add($Response)
+        if ($Explicit -or -not [VCFAConnection]::IsPage($Response)) { return $Pages.ToArray() }
+
+        $Count = @($Response.content).Count
+        if ($Count -eq 0) { return $Pages.ToArray() }
+        $Names = $Response.PSObject.Properties.Name
+
+        if ($Names -contains 'last') {
+            # --- Spring paging: page=N&size=S. With a total, the other pages are requested together.
+            if ($Response.last) { return $Pages.ToArray() }
+            $Size = if ($Response.size) { [int]$Response.size } else { $Count }
+            $TotalPages = 0
+            if ($Names -contains 'totalPages' -and $Response.totalPages) { $TotalPages = [int]$Response.totalPages }
+            elseif ($Names -contains 'totalElements' -and $null -ne $Response.totalElements) { $TotalPages = [int][Math]::Ceiling([int64]$Response.totalElements / $Size) }
+            if ($TotalPages -gt 1) {
+                $Uris = @(for ($PageNumber = 1; $PageNumber -lt $TotalPages; $PageNumber++) { "$BaseUri$($Separator)page=$PageNumber&size=$Size" })
+                foreach ($Page in $this.SendMany($Uris)) { $Pages.Add($Page) }
+                return $Pages.ToArray()
+            }
+            # --- No total: one page after another until the last
+            $PageNumber = 0
+            while (-not $Response.last) {
+                $PageNumber++
+                $Response = $this.Send('GET', "$BaseUri$($Separator)page=$PageNumber&size=$Size", $null)
+                $Pages.Add($Response)
+                if (@($Response.content).Count -eq 0) { break }
+            }
+            return $Pages.ToArray()
+        }
+
+        # --- OData paging: $skip/$top, with totalElements. The other pages are requested together.
+        $Total = [int64]$Response.totalElements
+        if ($Count -ge $Total) { return $Pages.ToArray() }
+        $Uris = @(for ($Skip = $Count; $Skip -lt $Total; $Skip += $Count) { "$BaseUri$($Separator)`$skip=$Skip&`$top=$Count" })
+        foreach ($Page in $this.SendMany($Uris)) { $Pages.Add($Page) }
         return $Pages.ToArray()
     }
 
     # --- The items of every page. A response that is not a page is returned as the single item.
+    # --- GET several built paths (see BuildUri), up to MaxParallelRequests at a time, and return the
+    # --- responses in the same order. Requests run in parallel on PowerShell 7 (ForEach-Object
+    # --- -Parallel, with plain hashtables only: class methods cannot run in other runspaces). A request
+    # --- that fails in parallel is sent again on its own through Send(), which renews the token on a
+    # --- 401 and turns errors into VCFAApiException.
+    [object[]] SendMany([string[]]$PathsAndQueries) {
+        $Count = @($PathsAndQueries).Count
+        $Results = [object[]]::new($Count)
+        $Done = [bool[]]::new($Count)
+        $Parallel = $Count -gt 1 -and $this.MaxParallelRequests -gt 1 -and $global:PSVersionTable.PSVersion.Major -ge 7
+        if ($Parallel) {
+            if (-not $this.IsConnected) {
+                throw "The connection to $($this.Server) was closed with Disconnect-VCFAServer. Run Connect-VCFAServer again"
+            }
+            if ($this.TokenNeedsRefresh()) { $this.RefreshAccessToken() }
+            $Work = for ($Index = 0; $Index -lt $Count; $Index++) {
+                $Params = $this.BaseParams('GET', "$($this.Server)$($PathsAndQueries[$Index])")
+                $Params.Headers.Authorization = "Bearer $($this.AccessToken)"
+                Write-Verbose -Message "GET $($Params.Uri) (parallel)"
+                [pscustomobject]@{ Index = $Index; Params = $Params }
+            }
+            $Answers = $Work | ForEach-Object -ThrottleLimit $this.MaxParallelRequests -Parallel {
+                $Request = $_
+                $RequestParams = $Request.Params
+                try { [pscustomobject]@{ Index = $Request.Index; Ok = $true; Response = (Invoke-RestMethod @RequestParams) } }
+                catch { [pscustomobject]@{ Index = $Request.Index; Ok = $false; Response = $null } }
+            }
+            foreach ($Answer in @($Answers)) {
+                if ($Answer.Ok) { $Results[$Answer.Index] = $Answer.Response; $Done[$Answer.Index] = $true }
+            }
+        }
+        for ($Index = 0; $Index -lt $Count; $Index++) {
+            if (-not $Done[$Index]) { $Results[$Index] = $this.Send('GET', $PathsAndQueries[$Index], $null) }
+        }
+        return $Results
+    }
+
     [object[]] GetItems([string]$Path, [System.Collections.IDictionary]$Query) {
         $Items = [System.Collections.Generic.List[object]]::new()
         foreach ($Page in $this.GetPages($Path, $Query)) {

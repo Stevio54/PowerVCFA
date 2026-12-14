@@ -1117,12 +1117,26 @@ def gen_get(c):
     if listm:
         L.append(f'{ind}$vcfaQuery = ConvertTo-VCFAParameterHashtable -BoundParameters $PSBoundParameters -Map {hashtable_literal(mapping)}')
         if has_filter:
-            L.append(f"{ind}if ($Name -and -not $Filter -and -not ($Name | Where-Object {{ [WildcardPattern]::ContainsWildcardCharacters($_) }})) {{")
-            L.append(f"{ind}    $vcfaQuery['$filter'] = ($Name | ForEach-Object {{ \"name eq '$([VCFAObject]::EscapeOData($_))'\" }}) -join ' or '")
+            # --- -Name becomes a server-side filter (wildcards too, while the server accepts them); the
+            # --- full patterns are still matched on the client
+            field = o.cfg.get('name_by') or 'name'
+            L.append(f"{ind}if ($Name -and -not $Filter) {{")
+            L.append(f"{ind}    $vcfaQuery['$filter'] = ConvertTo-VCFANameFilter -Name $Name -Field '{field}' -Wildcard:{conn}.UseServerNameFilter")
             L.append(f'{ind}}}')
-        L.append(f'{ind}try {{')
-        L.append(f'{ind}    [{o.cls}]::Query({conn}, {pid}$vcfaQuery) | Where-Object {{ Test-VCFANameMatch -Value $_.Name -Pattern $Name }}')
-        L.append(f'{ind}}}')
+            L.append(f'{ind}try {{')
+            L.append(f'{ind}    $vcfaItems = try {{ [{o.cls}]::Query({conn}, {pid}$vcfaQuery) }}')
+            L.append(f'{ind}    catch {{')
+            L.append(f"{ind}        if ($Filter -or -not (Test-VCFAFilterRejected -ErrorRecord $_ -Filter $vcfaQuery['$filter'])) {{ throw }}")
+            L.append(f'{ind}        {conn}.UseServerNameFilter = $false')
+            L.append(f"{ind}        $vcfaQuery['$filter'] = ConvertTo-VCFANameFilter -Name $Name -Field '{field}'")
+            L.append(f'{ind}        [{o.cls}]::Query({conn}, {pid}$vcfaQuery)')
+            L.append(f'{ind}    }}')
+            L.append(f'{ind}    $vcfaItems | Where-Object {{ Test-VCFANameMatch -Value $_.Name -Pattern $Name }}')
+            L.append(f'{ind}}}')
+        else:
+            L.append(f'{ind}try {{')
+            L.append(f'{ind}    [{o.cls}]::Query({conn}, {pid}$vcfaQuery) | Where-Object {{ Test-VCFANameMatch -Value $_.Name -Pattern $Name }}')
+            L.append(f'{ind}}}')
         L.append(f'{ind}catch {{ $PSCmdlet.WriteError((ConvertTo-VCFAErrorRecord -ErrorRecord $_)) }}')
     if o.parent:
         L.append('        }')

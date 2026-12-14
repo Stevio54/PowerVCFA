@@ -158,6 +158,14 @@ Snapshot revert and delete pass the snapshot to the action through the first inp
 - **Tokens.** The access token is renewed `RefreshMarginSeconds` before its JWT `exp`, and once more after a 401. The refresh token (or API token) is kept as a `SecureString`. The access token is a hidden property.
 - **Connections.** They are tracked in module scope. The newest is the default unless `-NotDefault` is used, and they are mirrored to `$global:DefaultVCFAServer(s)` as PowerCLI does. `Disconnect-VCFAServer` marks a connection closed, so objects that still hold it fail clearly.
 
+## Listing performance
+
+- `VCFAConnection.GetPages` adds the connection's `PageSize` to the first request, with the parameter the service uses (`$top` for iaas, `size` for the Spring-paged services; see `PageSizeParameters`). A caller's own `page`, `$top`, `$skip` or `size` turns this off.
+- When the first page gives the total (OData `totalElements`, Spring `totalPages`/`totalElements`), the other pages go to `SendMany`, which sends up to `MaxParallelRequests` GETs at once with `ForEach-Object -Parallel`. Class methods cannot run in other runspaces, so the parallel blocks get plain hashtables (URI, headers, TLS options) and call `Invoke-RestMethod` only. A request that fails there is sent again through `Send()`, which renews the token on a 401 and raises `VCFAApiException`. Responses keep request order.
+- `ConvertTo-VCFANameFilter` turns `-Name` patterns into `$filter` clauses (`startswith`/`endswith`/`substringof` on `toupper(name)`). The iaas API documents only `eq`, `ne`, `and`, `or`, so callers catch a rejected filter (`Test-VCFAFilterRejected`), retry without it, and set the connection's `UseServerNameFilter` to `$false`. Names are always matched again on the client.
+- `VCFAMachine`'s owner, origin and OS properties are lazy script properties (registered in `PowerVCFA.psm1`) backed by hidden fields; deployments read for them are cached per connection for 60 seconds.
+- `VCFAMachineInventoryItem` (`Get-VCFAMachineInventory`) derives from `VCFADeploymentResource` and is built from one list of deployment resources with `expand=deployment`.
+
 ## Known quirks
 
 - **Editor and PSScriptAnalyzer report "Unable to find type"** in class files, because each file is analysed on its own. `TypeNotFound` is excluded in `tools/PSScriptAnalyzerSettings.psd1`. The module itself loads correctly.

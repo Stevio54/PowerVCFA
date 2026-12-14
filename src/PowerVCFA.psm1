@@ -48,7 +48,18 @@ $Script:VCFAExportedTypes = foreach ($Match in [regex]::Matches($ClassSource, '(
     }
 }
 
+# --- 5. Lazy properties. PowerShell classes have no property getters, so these are script properties
+# ---    on the class, computed when read (see VCFAMachine).
+# ---    The type is looked up by name: this script is cached too, so a type literal could still mean
+# ---    the classes of an earlier import.
+$MachineType = 'VCFAMachine' -as [type]
+foreach ($LazyProperty in $MachineType::LazyProperties) {
+    Update-TypeData -TypeName VCFAMachine -MemberType ScriptProperty -MemberName $LazyProperty -Force `
+        -Value ([scriptblock]::Create("`$this.GetLazyValue('$LazyProperty')"))
+}
+
 $ExecutionContext.SessionState.Module.OnRemove = {
+    Remove-TypeData -TypeName VCFAMachine -ErrorAction SilentlyContinue
     foreach ($Type in $Script:VCFAExportedTypes) { [void]$TypeAccelerators::Remove($Type.FullName) }
     Remove-Variable -Name DefaultVCFAServer, DefaultVCFAServers -Scope Global -Force -ErrorAction SilentlyContinue
 }

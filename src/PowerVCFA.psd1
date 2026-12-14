@@ -144,6 +144,7 @@ FunctionsToExport = @(
     'Get-VCFALoadBalancerNetworkInterface',
     'Get-VCFAMachine',
     'Get-VCFAMachineDisk',
+    'Get-VCFAMachineInventory',
     'Get-VCFAMachineNetworkInterface',
     'Get-VCFAMachineSnapshot',
     'Get-VCFANetwork',

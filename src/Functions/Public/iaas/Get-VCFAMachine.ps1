@@ -29,9 +29,10 @@ function Get-VCFAMachine {
     .PARAMETER Filter
     An OData $filter expression, e.g. "powerState eq 'OFF'"
 
-    .PARAMETER SkipDeploymentDetails
-    Do not read the machines' deployments. OwnedBy is then the owner the iaas API reports, and Origin is
-    empty until GetResource() or LoadDeploymentDetails() is called. Faster for large lists.
+    .PARAMETER IncludeDeploymentDetails
+    Read the machines' deployments now, in bulk (one call per 25 deployments), for OwnedBy, OwnerType,
+    Origin and the OS. Without it these properties are read the first time you use them, one deployment
+    at a time. Use it when you will filter or show these properties for many machines.
 
     .PARAMETER Server
     The connection to use. Defaults to the default connection; ignored for -Deployment and -Project.
@@ -49,7 +50,7 @@ function Get-VCFAMachine {
     Get-VCFADeployment -Name 'my-app' | Get-VCFAMachine
 
     .EXAMPLE
-    Get-VCFAMachine | Where-Object Origin -eq 'ONBOARDED' | Format-Table Name, OwnedBy, Origin
+    Get-VCFAMachine -IncludeDeploymentDetails | Where-Object Origin -eq 'ONBOARDED' | Format-Table Name, OwnedBy, Origin
 
     .EXAMPLE
     (Get-VCFAMachine -Name 'web01').GetResource().GetActions()
@@ -81,7 +82,7 @@ function Get-VCFAMachine {
         [String]$Filter,
 
         [Parameter()]
-        [Switch]$SkipDeploymentDetails,
+        [Switch]$IncludeDeploymentDetails,
 
         [Parameter()]
         [Object]$Server
@@ -103,14 +104,17 @@ function Get-VCFAMachine {
                     }
                 }
                 'ByName' {
-                    foreach ($Item in $Name) {
-                        if ([WildcardPattern]::ContainsWildcardCharacters($Item)) {
-                            [VCFAMachine]::Query($Connection, $null) | Where-Object { $_.Name -like $Item }
-                        }
-                        else {
-                            [VCFAMachine]::Query($Connection, "name eq '$([VCFAObject]::EscapeOData($Item))'")
-                        }
+                    # --- One query for all names, filtered on the server where it can be (see
+                    # --- ConvertTo-VCFANameFilter); the full patterns are then matched here
+                    $NameFilter = ConvertTo-VCFANameFilter -Name $Name -Wildcard:$Connection.UseServerNameFilter
+                    $Found = try { [VCFAMachine]::Query($Connection, $NameFilter) }
+                    catch {
+                        if (-not (Test-VCFAFilterRejected -ErrorRecord $_ -Filter $NameFilter)) { throw }
+                        Write-Verbose -Message "$($Connection.Server) does not support the name filter $NameFilter; matching names here"
+                        $Connection.UseServerNameFilter = $false
+                        [VCFAMachine]::Query($Connection, (ConvertTo-VCFANameFilter -Name $Name))
                     }
+                    $Found | Where-Object { Test-VCFANameMatch -Value $_.Name -Pattern $Name }
                 }
                 'ByDeployment' { foreach ($Item in $Deployment) { $Item.GetMachines() } }
                 'ByProject'    { foreach ($Item in $Project) { $Item.GetMachines() } }
@@ -121,10 +125,10 @@ function Get-VCFAMachine {
             $PSCmdlet.WriteError((ConvertTo-VCFAErrorRecord -ErrorRecord $_))
         }
         $Machines = @($Machines | Where-Object { $_ -is [VCFAMachine] })
-        if ($Machines.Count -and -not $SkipDeploymentDetails.IsPresent) {
+        if ($Machines.Count -and $IncludeDeploymentDetails.IsPresent) {
             try { [VCFAMachine]::LoadDeploymentDetails([VCFAMachine[]]$Machines) }
             catch {
-                Write-Warning -Message "Could not read the machines' deployments, so OwnedBy is the iaas owner and Origin is empty: $($_.Exception.Message)"
+                Write-Warning -Message "Could not read the machines' deployments now; OwnedBy, Origin and the OS will be read when you use them: $($_.Exception.Message)"
             }
         }
         $Machines

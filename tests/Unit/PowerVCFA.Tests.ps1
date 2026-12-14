@@ -1145,13 +1145,15 @@ Describe 'Machine owner, origin, operating system and resource' {
     BeforeEach {
         Reset-TestConnections
         $Script:Connection = Connect-TestServer
+        InModuleScope PowerVCFA { [VCFAMachine]::ClearDeploymentCache() }
         $Global:VCFATestUris = [System.Collections.Generic.List[string]]::new()
         Mock Invoke-RestMethod -ModuleName PowerVCFA {
             $Global:VCFATestUris.Add($Uri.OriginalString)
             $Path = $Uri.AbsolutePath
             if ($Path -eq '/iaas/api/machines') {
-                return [pscustomobject]@{ totalElements = 2; numberOfElements = 2; content = @(
+                return [pscustomobject]@{ totalElements = 3; numberOfElements = 3; content = @(
                     [pscustomobject]@{ id = 'm1'; name = 'web01'; deploymentId = 'd1'; owner = 'provisioner@corp'; ownerType = 'USER' },
+                    [pscustomobject]@{ id = 'm3'; name = 'web02'; deploymentId = 'd1'; owner = 'provisioner@corp'; ownerType = 'USER' },
                     [pscustomobject]@{ id = 'm2'; name = 'loose01'; owner = 'iaas-owner@corp'; ownerType = 'USER'
                                        customProperties = [pscustomobject]@{ osType = 'LINUX'; softwareName = 'Ubuntu Linux (64-bit)' } }
                 ) }
@@ -1165,55 +1167,72 @@ Describe 'Machine owner, origin, operating system and resource' {
                     resources = @(
                         [pscustomobject]@{ id = 'r0'; name = 'net'; type = 'Cloud.vSphere.Network'; origin = 'DEPLOYED'; properties = [pscustomobject]@{} },
                         [pscustomobject]@{ id = 'r1'; name = 'web01'; type = 'Cloud.vSphere.Machine'; origin = 'ONBOARDED'
-                                           properties = [pscustomobject]@{ resourceId = 'm1'; osType = 'WINDOWS'; softwareName = 'Microsoft Windows Server 2022 (64-bit)' } }
+                                           properties = [pscustomobject]@{ resourceId = 'm1'; osType = 'WINDOWS'; softwareName = 'Microsoft Windows Server 2022 (64-bit)' } },
+                        [pscustomobject]@{ id = 'r3'; name = 'web02'; type = 'Cloud.vSphere.Machine'; origin = 'DEPLOYED'
+                                           properties = [pscustomobject]@{ resourceId = 'm3'; osType = 'LINUX' } }
                     )
                 }) }
             }
             throw "unexpected call $Path"
         }
+        function Get-DeploymentCall { @($Global:VCFATestUris | Where-Object { $_ -like '*/deployment/*' }) }
     }
 
     AfterAll { Remove-Variable -Name VCFATestUris -Scope Global -ErrorAction SilentlyContinue }
 
-    It 'fills OwnedBy, Origin and the OS from the deployment in one call' {
+    It 'makes no deployment calls until a lazy property is read' {
         $Machines = Get-VCFAMachine
-        $Web = $Machines | Where-Object Name -eq 'web01'
+        $Machines.Count | Should -Be 3
+        $null = $Machines | Format-Table | Out-String
+        @(Get-DeploymentCall).Count | Should -Be 0
+    }
+
+    It 'loads OwnedBy, Origin and the OS from the deployment when read' {
+        $Web = Get-VCFAMachine | Where-Object Name -eq 'web01'
         $Web.OwnedBy | Should -Be 'alice@corp'
+        $Web.OwnerType | Should -Be 'USER'
         $Web.Origin | Should -Be 'ONBOARDED'
         $Web.OsType | Should -Be 'WINDOWS'
         $Web.OperatingSystem | Should -Be 'Microsoft Windows Server 2022 (64-bit)'
-
-        $Deployments = @($Global:VCFATestUris | Where-Object { $_ -like '*/deployment/api/deployments*' })
-        $Deployments.Count | Should -Be 1
-        $Deployments[0] | Should -BeLike '*ids=d1*'
-        $Deployments[0] | Should -BeLike '*expandResources=true*'
+        $Calls = @(Get-DeploymentCall)
+        $Calls.Count | Should -Be 1
+        $Calls[0] | Should -BeLike '*ids=d1*'
+        $Calls[0] | Should -BeLike '*expandResources=true*'
     }
 
-    It 'keeps the iaas owner and the custom properties for a machine without a deployment' {
+    It 'shares one deployment read between machines of the same deployment' {
+        $Machines = Get-VCFAMachine
+        ($Machines | Where-Object Name -eq 'web01').Origin | Should -Be 'ONBOARDED'
+        ($Machines | Where-Object Name -eq 'web02').Origin | Should -Be 'DEPLOYED'
+        @(Get-DeploymentCall).Count | Should -Be 1
+    }
+
+    It 'needs no call for a machine without a deployment' {
         $Loose = Get-VCFAMachine | Where-Object Name -eq 'loose01'
         $Loose.OwnedBy | Should -Be 'iaas-owner@corp'
         $Loose.Origin | Should -BeNullOrEmpty
         $Loose.OsType | Should -Be 'LINUX'
         $Loose.OperatingSystem | Should -Be 'Ubuntu Linux (64-bit)'
         $Loose.GetResource() | Should -BeNullOrEmpty
+        @(Get-DeploymentCall).Count | Should -Be 0
     }
 
-    It 'returns the machine resource from GetResource() without another call' {
+    It 'returns the machine resource from GetResource() without another call once loaded' {
         $Web = Get-VCFAMachine | Where-Object Name -eq 'web01'
+        $null = $Web.Origin
         $Before = $Global:VCFATestUris.Count
         $Resource = $Web.GetResource()
         $Resource | Should -BeOfType 'VCFADeploymentResource'
         $Resource.Id | Should -Be 'r1'
-        $Resource.DeploymentId | Should -Be 'd1'
         $Web.GetDeploymentResource().Id | Should -Be 'r1'
         $Global:VCFATestUris.Count | Should -Be $Before
     }
 
-    It 'skips the deployments with -SkipDeploymentDetails' {
-        $Web = Get-VCFAMachine -SkipDeploymentDetails | Where-Object Name -eq 'web01'
-        $Web.OwnedBy | Should -Be 'provisioner@corp'
-        $Web.Origin | Should -BeNullOrEmpty
-        @($Global:VCFATestUris | Where-Object { $_ -like '*/deployment/*' }).Count | Should -Be 0
+    It 'loads every deployment up front with -IncludeDeploymentDetails' {
+        $Machines = Get-VCFAMachine -IncludeDeploymentDetails
+        @(Get-DeploymentCall).Count | Should -Be 1
+        ($Machines | Where-Object Origin -eq 'ONBOARDED').Name | Should -Be 'web01'
+        @(Get-DeploymentCall).Count | Should -Be 1
     }
 
     It 'reads the resources separately when the server ignores expandResources' {
@@ -1233,19 +1252,223 @@ Describe 'Machine owner, origin, operating system and resource' {
         $Web.Origin | Should -Be 'DEPLOYED'
     }
 
-    It 'loads the details again on Refresh() once they were loaded' {
+    It 'reads the deployment again after Refresh()' {
         $Web = Get-VCFAMachine -Id 'm1'
         $Web.Origin | Should -Be 'ONBOARDED'
         $null = $Web.Refresh()
-        $Web.Origin | Should -Be 'ONBOARDED'
         $Web.OwnedBy | Should -Be 'alice@corp'
+        @(Get-DeploymentCall).Count | Should -Be 2
     }
 
-    It 'loads the details for one machine on request' {
-        $Web = Get-VCFAMachine -Id 'm1' -SkipDeploymentDetails
+    It 'warns once and returns the iaas values when the deployment cannot be read' {
+        Mock Invoke-RestMethod -ModuleName PowerVCFA {
+            $Global:VCFATestUris.Add($Uri.OriginalString)
+            if ($Uri.AbsolutePath -eq '/iaas/api/machines/m1') { return [pscustomobject]@{ id = 'm1'; name = 'web01'; deploymentId = 'd1'; owner = 'provisioner@corp' } }
+            throw New-HttpError -StatusCode 403 -Body '{"message":"Forbidden"}'
+        }
+        $Web = Get-VCFAMachine -Id 'm1'
+        $Web.OwnedBy 3>$null | Should -Be 'provisioner@corp'
         $Web.Origin | Should -BeNullOrEmpty
-        $Web.LoadDeploymentDetails()
-        $Web.Origin | Should -Be 'ONBOARDED'
-        $Web.OsType | Should -Be 'WINDOWS'
+        @(Get-DeploymentCall).Count | Should -Be 1
+    }
+}
+
+# ================================================================================================
+Describe 'Faster listing: page size, page batches, name filters, machine inventory' {
+
+    BeforeEach {
+        Reset-TestConnections
+        $Script:Connection = Connect-TestServer
+        $Global:VCFATestUris = [System.Collections.Generic.List[string]]::new()
+    }
+
+    AfterAll { Remove-Variable -Name VCFATestUris -Scope Global -ErrorAction SilentlyContinue }
+
+    Context 'Page size and page batches' {
+
+        It 'asks the iaas API for large pages and requests the remaining pages by offset, in order' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add($Uri.OriginalString)
+                $Skip = if ($Uri.OriginalString -match '\$skip=(\d+)') { [int]$Matches[1] } else { 0 }
+                $Take = [Math]::Min(200, 450 - $Skip)
+                [pscustomobject]@{ totalElements = 450; numberOfElements = $Take; content = @(for ($i = $Skip; $i -lt $Skip + $Take; $i++) { [pscustomobject]@{ id = "m$i" } }) }
+            }
+            $Items = $Script:Connection.GetItems('/iaas/api/machines', $null)
+            $Items.Count | Should -Be 450
+            $Items[0].id | Should -Be 'm0'
+            $Items[449].id | Should -Be 'm449'
+            $Global:VCFATestUris.Count | Should -Be 3
+            $Global:VCFATestUris[0] | Should -BeLike '*$top=200*'
+            $Global:VCFATestUris[1] | Should -BeLike '*$skip=200&$top=200'
+            $Global:VCFATestUris[2] | Should -BeLike '*$skip=400&$top=200'
+        }
+
+        It 'uses the page size the server returned for the following pages' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add($Uri.OriginalString)
+                $Skip = if ($Uri.OriginalString -match '\$skip=(\d+)') { [int]$Matches[1] } else { 0 }
+                $Take = [Math]::Min(100, 250 - $Skip)
+                [pscustomobject]@{ totalElements = 250; content = @(for ($i = $Skip; $i -lt $Skip + $Take; $i++) { [pscustomobject]@{ id = "m$i" } }) }
+            }
+            ($Script:Connection.GetItems('/iaas/api/machines', $null)).Count | Should -Be 250
+            $Global:VCFATestUris[1] | Should -BeLike '*$skip=100&$top=100'
+            $Global:VCFATestUris[2] | Should -BeLike '*$skip=200&$top=100'
+        }
+
+        It 'requests the remaining Spring pages by number when the total is known' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add($Uri.OriginalString)
+                $Page = if ($Uri.OriginalString -match '[?&]page=(\d+)') { [int]$Matches[1] } else { 0 }
+                [pscustomobject]@{ content = @([pscustomobject]@{ id = "d$Page" }); last = ($Page -eq 2); size = 200; totalPages = 3; totalElements = 3 }
+            }
+            $Items = $Script:Connection.GetItems('/deployment/api/deployments', $null)
+            ($Items.id -join ',') | Should -Be 'd0,d1,d2'
+            $Global:VCFATestUris[0] | Should -BeLike '*size=200'
+            $Global:VCFATestUris[1] | Should -BeLike '*page=1&size=200'
+            $Global:VCFATestUris[2] | Should -BeLike '*page=2&size=200'
+        }
+
+        It 'follows Spring pages one by one when there is no total' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add($Uri.OriginalString)
+                $Page = if ($Uri.OriginalString -match '[?&]page=(\d+)') { [int]$Matches[1] } else { 0 }
+                [pscustomobject]@{ content = @([pscustomobject]@{ id = "d$Page" }); last = ($Page -eq 1); size = 1 }
+            }
+            ($Script:Connection.GetItems('/deployment/api/deployments', $null)).Count | Should -Be 2
+            $Global:VCFATestUris[1] | Should -BeLike '*page=1&size=1'
+        }
+
+        It 'sends no page size with PageSize 0, or for services without a known page parameter' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA { $Global:VCFATestUris.Add($Uri.OriginalString); [pscustomobject]@{ content = @(); totalElements = 0 } }
+            $null = $Script:Connection.GetItems('/csp/gateway/am/api/orgs/o1/users', $null)
+            $Script:Connection.PageSize = 0
+            $null = $Script:Connection.GetItems('/iaas/api/machines', $null)
+            $Global:VCFATestUris[0] | Should -Not -BeLike '*size=*'
+            $Global:VCFATestUris[1] | Should -Not -BeLike '*$top=*'
+        }
+
+        It 'sets the page size and parallel requests from Connect-VCFAServer' {
+            $Command = Get-Command Connect-VCFAServer
+            $Command.Parameters['PageSize'].ParameterType | Should -Be ([int])
+            $Command.Parameters['MaxParallelRequests'].ParameterType | Should -Be ([int])
+            $Script:Connection.PageSize | Should -Be 200
+            $Script:Connection.MaxParallelRequests | Should -Be 4
+        }
+
+        It 'returns SendMany responses in request order' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA { [pscustomobject]@{ path = $Uri.AbsolutePath } }
+            $Responses = $Script:Connection.SendMany([string[]]@('/iaas/api/a', '/iaas/api/b', '/iaas/api/c'))
+            ($Responses.path -join ',') | Should -Be '/iaas/api/a,/iaas/api/b,/iaas/api/c'
+        }
+    }
+
+    Context 'Name filters' {
+
+        It 'turns wildcard names into server-side filters' -TestCases @(
+            @{ Pattern = 'web*'; Expected = "startswith(toupper(name),'WEB')" }
+            @{ Pattern = '*-db'; Expected = "endswith(toupper(name),'-DB')" }
+            @{ Pattern = '*prod*'; Expected = "substringof('PROD',toupper(name))" }
+            @{ Pattern = 'web?01'; Expected = "startswith(toupper(name),'WEB')" }
+            @{ Pattern = "o'brien*"; Expected = "startswith(toupper(name),'O''BRIEN')" }
+            @{ Pattern = 'db01'; Expected = "name eq 'db01'" }
+        ) {
+            param($Pattern, $Expected)
+            InModuleScope PowerVCFA -Parameters @{ Pattern = $Pattern } { param($Pattern) ConvertTo-VCFANameFilter -Name $Pattern -Wildcard } | Should -Be $Expected
+        }
+
+        It 'combines several names and gives up on patterns without a literal part' {
+            InModuleScope PowerVCFA { ConvertTo-VCFANameFilter -Name 'a*', 'b1' -Wildcard } | Should -Be "(startswith(toupper(name),'A')) or (name eq 'b1')"
+            InModuleScope PowerVCFA { ConvertTo-VCFANameFilter -Name '*' -Wildcard } | Should -BeNullOrEmpty
+            InModuleScope PowerVCFA { ConvertTo-VCFANameFilter -Name 'web*' } | Should -BeNullOrEmpty
+        }
+
+        It 'filters Get-VCFAMachine -Name wildcards on the server' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add([Uri]::UnescapeDataString($Uri.OriginalString))
+                [pscustomobject]@{ totalElements = 2; content = @([pscustomobject]@{ id = 'm1'; name = 'WEB01' }, [pscustomobject]@{ id = 'm2'; name = 'webserver' }) }
+            }
+            $Machines = Get-VCFAMachine -Name 'web*'
+            $Machines.Count | Should -Be 2
+            $Global:VCFATestUris[0] | Should -BeLike "*`$filter=startswith(toupper(name),'WEB')*"
+        }
+
+        It 'lists without the filter, and stops using such filters, when the server rejects one' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add([Uri]::UnescapeDataString($Uri.OriginalString))
+                if ($Uri.OriginalString -match 'toupper') { throw New-HttpError -StatusCode 400 -Body '{"message":"Unsupported function"}' }
+                [pscustomobject]@{ totalElements = 2; content = @([pscustomobject]@{ id = 'm1'; name = 'web01' }, [pscustomobject]@{ id = 'm2'; name = 'db01' }) }
+            }
+            $Machines = Get-VCFAMachine -Name 'web*'
+            $Machines.Name | Should -Be 'web01'
+            $Script:Connection.UseServerNameFilter | Should -BeFalse
+            $Global:VCFATestUris.Count | Should -Be 2
+            $null = Get-VCFAMachine -Name 'db*'
+            $Global:VCFATestUris[2] | Should -Not -BeLike '*toupper*'
+        }
+
+        It 'filters generated Get commands on the server too' {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add([Uri]::UnescapeDataString($Uri.OriginalString))
+                [pscustomobject]@{ totalElements = 1; content = @([pscustomobject]@{ id = 'f1'; name = 'small' }) }
+            }
+            $null = Get-VCFABlockDevice -Name 'sm*'
+            $Global:VCFATestUris[0] | Should -BeLike "*startswith(toupper(name),'SM')*"
+        }
+    }
+
+    Context 'Machine inventory' {
+
+        BeforeEach {
+            Mock Invoke-RestMethod -ModuleName PowerVCFA {
+                $Global:VCFATestUris.Add([Uri]::UnescapeDataString($Uri.OriginalString))
+                if ($Uri.AbsolutePath -eq '/iaas/api/machines/m1') { return [pscustomobject]@{ id = 'm1'; name = 'web01' } }
+                [pscustomobject]@{ last = $true; totalElements = 2; content = @(
+                    [pscustomobject]@{ id = 'r1'; name = 'Cloud_vSphere_Machine_1'; type = 'Cloud.vSphere.Machine'; origin = 'ONBOARDED'; deploymentId = 'd1'; projectId = 'p1'
+                        properties = [pscustomobject]@{ resourceName = 'web01'; resourceId = 'm1'; powerState = 'ON'; address = '10.0.0.5'; osType = 'WINDOWS'; softwareName = 'Microsoft Windows Server 2022 (64-bit)' }
+                        deployment = [pscustomobject]@{ id = 'd1'; name = 'app'; ownedBy = 'alice@corp'; ownerType = 'USER' } },
+                    [pscustomobject]@{ id = 'r2'; name = 'Cloud_vSphere_Machine_1'; type = 'Cloud.vSphere.Machine'; origin = 'DEPLOYED'; deploymentId = 'd2'
+                        properties = [pscustomobject]@{ resourceName = 'db01'; resourceId = 'm2'; powerState = 'OFF'; osType = 'LINUX' }
+                        deployment = [pscustomobject]@{ id = 'd2'; name = 'data'; ownedBy = 'bob@corp'; ownerType = 'USER' } }
+                ) }
+            }
+        }
+
+        It 'lists machine resources with the deployment expanded, in one request' {
+            $Items = Get-VCFAMachineInventory
+            $Items.Count | Should -Be 2
+            $Global:VCFATestUris.Count | Should -Be 1
+            $Global:VCFATestUris[0] | Should -BeLike '*/deployment/api/resources?*'
+            $Global:VCFATestUris[0] | Should -BeLike '*resourceTypes=Cloud.vSphere.Machine,Cloud.Machine,*'
+            $Global:VCFATestUris[0] | Should -BeLike '*expand=deployment*'
+        }
+
+        It 'maps owner, origin, OS, power state and address' {
+            $Web = Get-VCFAMachineInventory | Where-Object Name -eq 'web01'
+            $Web | Should -BeOfType 'VCFAMachineInventoryItem'
+            $Web | Should -BeOfType 'VCFADeploymentResource'
+            $Web.ComponentName | Should -Be 'Cloud_vSphere_Machine_1'
+            $Web.MachineId | Should -Be 'm1'
+            $Web.OwnedBy | Should -Be 'alice@corp'
+            $Web.Origin | Should -Be 'ONBOARDED'
+            $Web.OsType | Should -Be 'WINDOWS'
+            $Web.OperatingSystem | Should -Be 'Microsoft Windows Server 2022 (64-bit)'
+            $Web.PowerState | Should -Be ([VCFAPowerState]::On)
+            $Web.Address | Should -Be '10.0.0.5'
+            $Web.DeploymentName | Should -Be 'app'
+        }
+
+        It 'passes origin, project and a search term to the server and matches names here' {
+            $Items = Get-VCFAMachineInventory -Name 'web*' -Origin ONBOARDED -ProjectId 'p1'
+            @($Items).Count | Should -Be 1
+            $Global:VCFATestUris[0] | Should -BeLike '*origin=ONBOARDED*'
+            $Global:VCFATestUris[0] | Should -BeLike '*projects=p1*'
+            $Global:VCFATestUris[0] | Should -BeLike '*search=web*'
+        }
+
+        It 'returns the full machine from GetMachine()' {
+            $Machine = (Get-VCFAMachineInventory -Name 'web01').GetMachine()
+            $Machine | Should -BeOfType 'VCFAMachine'
+            $Global:VCFATestUris[-1] | Should -BeLike '*/iaas/api/machines/m1*'
+        }
     }
 }

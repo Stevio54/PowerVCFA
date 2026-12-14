@@ -34,6 +34,15 @@
     .PARAMETER SslProtocol
     Restrict the TLS version, e.g. Tls12
 
+    .PARAMETER PageSize
+    Items to ask for per page when listing (default 200). Fewer, larger pages make long lists faster.
+    The server may return fewer per page than asked. 0 uses the server's own default.
+    Change it later with $DefaultVCFAServer.PageSize = <n>.
+
+    .PARAMETER MaxParallelRequests
+    How many pages of a long list are requested at the same time (default 4). 1 requests them one
+    after another. Change it later with $DefaultVCFAServer.MaxParallelRequests = <n>.
+
     .PARAMETER NotDefault
     Do not make this connection the default
 
@@ -85,10 +94,20 @@
         [String]$SslProtocol = 'Default',
 
         [Parameter()]
-        [Switch]$NotDefault
+        [Switch]$NotDefault,
+
+        [Parameter()]
+        [ValidateRange(0, 10000)]
+        [Int]$PageSize = 200,
+
+        [Parameter()]
+        [ValidateRange(1, 32)]
+        [Int]$MaxParallelRequests = 4
     )
 
     $Connection = [VCFAConnection]::new($Server, $SkipCertificateCheck.IsPresent, $SslProtocol)
+    $Connection.PageSize = $PageSize
+    $Connection.MaxParallelRequests = $MaxParallelRequests
 
     try {
         if ($PSCmdlet.ParameterSetName -eq 'APIToken') {

@@ -75,11 +75,27 @@ Get-VCFAApproval | Approve-VCFAApproval -Comment 'Approved for Q3'
 Get-VCFABlueprint -Name 'web' | Get-VCFABlueprintVersion | Where-Object Version -eq '2.0' | Publish-VCFABlueprintVersion
 ```
 
-Machines from `Get-VCFAMachine` also carry details from their deployment: `OwnedBy` and `OwnerType` (the deployment's owner; the iaas owner for a machine without a deployment), `Origin` (`DEPLOYED`, `ONBOARDED`, `MIGRATED` or `DISCOVERED`; empty without a deployment), and `OsType` and `OperatingSystem` (from the machine's custom properties, or its deployment resource). They cost one extra call per 25 deployments; `-SkipDeploymentDetails` leaves them out, and `$Machine.LoadDeploymentDetails()` loads them later.
+Machines from `Get-VCFAMachine` also carry details from their deployment: `OwnedBy` and `OwnerType` (the deployment's owner; the iaas owner for a machine without a deployment), `Origin` (`DEPLOYED`, `ONBOARDED`, `MIGRATED` or `DISCOVERED`; empty without a deployment), and `OsType` and `OperatingSystem` (from the machine's custom properties, or its deployment resource). These are lazy: `Get-VCFAMachine` does not read the deployments, and a machine reads its deployment (with the resources) the first time one of these properties is used. Machines in the same deployment share that read for 60 seconds. To filter or show them for many machines, `-IncludeDeploymentDetails` reads all the deployments up front in bulk, one call per 25 deployments. `Select-Object *`, `Format-List *` and `ConvertTo-Json` read every property, so they load the details too.
 
 ```powershell
-Get-VCFAMachine | Where-Object Origin -eq 'ONBOARDED' | Format-Table Name, OwnedBy, OsType, OperatingSystem
+Get-VCFAMachine -IncludeDeploymentDetails | Where-Object Origin -eq 'ONBOARDED' | Format-Table Name, OwnedBy, OsType, OperatingSystem
+(Get-VCFAMachine -Name web01).Origin      # reads web01's deployment now
 ```
+
+For reports on many machines, `Get-VCFAMachineInventory` is faster still: one paged list of the machine resources of all deployments, with each deployment expanded, gives every machine's owner, origin, OS, power state and address. Its results are deployment resources (day-2 actions work on them), and `GetMachine()` returns the full machine. It lists only machines in deployments, including onboarded ones.
+
+```powershell
+Get-VCFAMachineInventory -Origin ONBOARDED | Format-Table Name, OwnedBy, OsType, OperatingSystem
+Get-VCFAMachineInventory | Group-Object OsType | Select-Object Name, Count
+```
+
+### Speed
+
+- **Page size.** Lists ask for 200 items per page instead of the server's default (often 20), so long lists need far fewer requests. `Connect-VCFAServer -PageSize` changes it; the server may return fewer per page than asked.
+- **Pages in parallel.** Once the first page gives the total, the remaining pages are requested together, 4 at a time (`Connect-VCFAServer -MaxParallelRequests`). `Get-VCFAMachine -IncludeDeploymentDetails` sends its deployment batches the same way.
+- **Name filters on the server.** `-Name` with wildcards (`web*`, `*-db`, `*prod*`) becomes a case-insensitive `$filter`, so only matching objects are downloaded; the full pattern is still matched in PowerShell. If a server rejects such a filter, the command lists without it and the connection stops sending them (`$DefaultVCFAServer.UseServerNameFilter`).
+
+Both settings can be changed on a connection later, e.g. `$DefaultVCFAServer.PageSize = 500`.
 
 Every object has typed properties, such as `PowerState` (an enum) and `CreatedAt` (a `[datetime]`). It also has `ExtensionData`, which holds the full API response for fields that have no property of their own, and `Server`, the server it came from. The class names work in your own scripts after `Import-Module`, for example `[VCFAMachine]` or `[VCFARequestState]::Succeeded`.
 
